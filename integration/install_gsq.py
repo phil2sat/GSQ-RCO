@@ -26,7 +26,7 @@ def main() -> int:
     source = main_py.read_text(encoding="utf-8")
     marker = "elif 'gemma-4-31b' in name_lower:"
     insertion = (
-        "    elif ('gemma-4-26b' in name_lower or 'gemma-4-a4b' in name_lower "
+        "elif ('gemma-4-26b' in name_lower or 'gemma-4-a4b' in name_lower "
         "or ('gemma-4' in name_lower and 'a4b' in name_lower)):\n"
         "        from src.models.gemma4_a4b import Gemma4A4BWrapper\n"
         "        return Gemma4A4BWrapper(model_name, tokenizer, batch_size, seqlen, device, dtype)\n"
