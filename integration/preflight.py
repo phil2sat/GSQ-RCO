@@ -94,13 +94,11 @@ def main() -> int:
 
     from safetensors import safe_open
 
-    checked_shards = {}
     for name, shard in tensor_shards.items():
         if not shard.is_file():
             fail(f"Missing safetensors shard for {name}: {shard}")
-        if shard not in checked_shards:
-            checked_shards[shard] = safe_open(str(shard), framework="pt", device="cpu")
-        actual_shape = tuple(checked_shards[shard].get_slice(name).get_shape())
+        with safe_open(str(shard), framework="pt", device="cpu") as handle:
+            actual_shape = tuple(handle.get_slice(name).get_shape())
         expected_shape = EXPECTED_TENSORS[name]
         if actual_shape != expected_shape:
             fail(f"{name}: expected shape {expected_shape}, found {actual_shape}")
@@ -138,9 +136,6 @@ def main() -> int:
         print(f"HIP: {torch.version.hip}")
         if not torch.cuda.is_bf16_supported():
             fail("The selected GPU/runtime does not report BF16 support.")
-
-    for handle in checked_shards.values():
-        handle.__exit__(None, None, None)
 
     print("Preflight: PASS")
     return 0
