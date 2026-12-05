@@ -41,10 +41,14 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self.fused_experts = self.is_moe
         if self.is_moe and not self.fused_expert_intermediate_size:
             raise ValueError("Gemma 4 A4B config is missing moe_intermediate_size.")
+        self._active_shared_kv_states = None
+        self._gpt_shared_state_queue = None
+        self._gpt_shared_state_cursor = 0
+        self._expert_calibration_cache = None
         if getattr(cfg, "hidden_size_per_layer_input", 0):
             raise NotImplementedError(
-                "Gemma 4 A4B with non-zero hidden_size_per_layer_input (PLE) "
-                "needs per-layer PLE capture before GSQ can be run safely."
+                "This GSQ adapter requires hidden_size_per_layer_input=0. "
+                "PLE-aware GSQ training is not silently approximated."
             )
         if self.is_moe and self.world_size != 1:
             raise NotImplementedError(
@@ -85,6 +89,111 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             ]
         return result
 
+    @staticmethod
+    def _copy_shared_kv_states(shared_states):
+        copied = {}
+        if shared_states is None:
+            return copied
+        for key, value in shared_states.items():
+            if isinstance(value, tuple):
+                copied[key] = tuple(
+                    item.detach().cpu().clone() if isinstance(item, torch.Tensor) else item
+                    for item in value
+                )
+            elif isinstance(value, torch.Tensor):
+                copied[key] = value.detach().cpu().clone()
+            else:
+                copied[key] = value
+        return copied
+
+    @staticmethod
+    def _slice_shared_kv_states(shared_states, sample_idx):
+        sliced = {}
+        for key, value in shared_states.items():
+            if isinstance(value, tuple):
+                sliced[key] = tuple(
+                    item[sample_idx : sample_idx + 1]
+                    if isinstance(item, torch.Tensor) and item.ndim > 0 else item
+                    for item in value
+                )
+            elif isinstance(value, torch.Tensor):
+                sliced[key] = (
+                    value[sample_idx : sample_idx + 1]
+                    if value.ndim > 0 else value
+                )
+            else:
+                sliced[key] = value
+        return sliced
+
+    @torch.no_grad()
+    def get_inputs(self, data_dict, data_loader):
+        from transformers.models.gemma4.modeling_gemma4 import (
+            create_causal_mask,
+            create_sliding_window_causal_mask,
+        )
+
+        current_layer = self.get_layer_module(self.current_layer_idx)
+        cache = {"index": 0}
+        data_dict["_shared_kv_states"] = []
+        self.kwargs = {}
+
+        def store_input_hook(_, args, kwargs):
+            start = cache["index"] * self.batch_size
+            end = min(start + self.batch_size, data_dict["input"].shape[0])
+            hidden_states = args[0] if isinstance(args, tuple) else args
+            data_dict["input"][start:end] = hidden_states
+            data_dict["_shared_kv_states"].append(
+                self._copy_shared_kv_states(kwargs.get("shared_kv_states"))
+            )
+            cache["index"] += 1
+            for key, value in kwargs.items():
+                if key == "shared_kv_states":
+                    continue
+                if key == "attention_mask":
+                    if value is not None:
+                        self._attention_mask_1 = value[:1]
+                elif key not in ("hidden_states", "past_key_values", "past_key_value"):
+                    self.kwargs[key] = value
+            raise ValueError
+
+        handle = current_layer.register_forward_pre_hook(store_input_hook, with_kwargs=True)
+        try:
+            total_batches = len(data_loader)
+            for batch_idx, batch in enumerate(data_loader):
+                try:
+                    self.model(batch.to(self.device))
+                except ValueError:
+                    pass
+                if self.rank == 0 and (batch_idx + 1) % max(
+                    1, total_batches // self.batch_report_divisor
+                ) == 0:
+                    print(
+                        f"  get_inputs: {batch_idx + 1}/{total_batches} batches",
+                        flush=True,
+                    )
+        finally:
+            handle.remove()
+
+        position_ids = torch.arange(
+            data_dict["input"].shape[1], device=self.device
+        ).unsqueeze(0)
+        sample = data_dict["input"][0:1].to(self.device)
+        self.position_embeddings = {
+            layer_type: self.model.model.rotary_emb(sample, position_ids, layer_type)
+            for layer_type in self.model.model.unique_layer_types
+        }
+        mask_kwargs = {
+            "config": self.model.config,
+            "inputs_embeds": sample,
+            "attention_mask": None,
+            "cache": None,
+            "position_ids": position_ids,
+        }
+        self.causal_mask_mapping = {
+            "full_attention": create_causal_mask(**mask_kwargs),
+            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+        }
+
     def _build_layer_inputs(self, batch_size=None):
         inputs = dict(self.kwargs)
         layer_type = self.model.config.layer_types[self.current_layer_idx]
@@ -98,8 +207,45 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 value.expand(batch_size, *value.shape[1:]) for value in position_embeddings
             )
         inputs["position_embeddings"] = position_embeddings
-        inputs.setdefault("shared_kv_states", {})
+
+        shared = self._active_shared_kv_states
+        if shared is None and self._gpt_shared_state_queue is not None:
+            batch_index = self._gpt_shared_state_cursor
+            self._gpt_shared_state_cursor += 1
+            shared = (
+                self._gpt_shared_state_queue[batch_index]
+                if batch_index < len(self._gpt_shared_state_queue) else {}
+            )
+        if shared is None:
+            shared = self.kwargs.get("shared_kv_states", {})
+        inputs["shared_kv_states"] = {
+            key: tuple(
+                item.to(self.device) if isinstance(item, torch.Tensor) else item
+                for item in value
+            ) if isinstance(value, tuple) else (
+                value.to(self.device) if isinstance(value, torch.Tensor) else value
+            )
+            for key, value in shared.items()
+        }
+        inputs["cache"] = None
         return inputs
+
+    @torch.no_grad()
+    def get_mlp_input_all(self, data_all):
+        num_samples = data_all["input"].shape[0]
+        num_batches = (num_samples + self.batch_size - 1) // self.batch_size
+        shared_states = data_all.get("_shared_kv_states", [])
+        try:
+            for batch_idx in range(num_batches):
+                start_idx = batch_idx * self.batch_size
+                end_idx = min((batch_idx + 1) * self.batch_size, num_samples)
+                self._active_shared_kv_states = (
+                    shared_states[batch_idx] if batch_idx < len(shared_states) else {}
+                )
+                batch = data_all["input"][start_idx:end_idx].to(self.device)
+                data_all["input"][start_idx:end_idx] = self.get_mlp_input(batch).detach().cpu()
+        finally:
+            self._active_shared_kv_states = None
 
     def get_mlp_input(self, batch):
         layer = self.get_layer_module(self.current_layer_idx)
