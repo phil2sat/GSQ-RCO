@@ -35,7 +35,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         cfg = getattr(self.model.config, "text_config", self.model.config)
         self.text_config = cfg
         self.layer_prefix = "model.language_model.layers"
-        self.num_layers = len(self.model.model.language_model.layers)
+        self.num_layers = len(self.model.model.layers)
         self.num_experts = int(getattr(cfg, "num_experts", 0) or 0)
         self.fused_expert_intermediate_size = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
         self.is_moe = self.num_experts > 0
@@ -58,7 +58,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             )
 
     def get_layer_module(self, idx):
-        return self.model.model.language_model.layers[idx]
+        return self.model.model.layers[idx]
 
     def _layer_prefixes(self, layer_name):
         layer_idx = int(layer_name.split(".")[-1])
@@ -180,11 +180,11 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         ).unsqueeze(0)
         sample = data_dict["input"][0:1].to(self.device)
         self.position_embeddings = {
-            layer_type: self.model.model.language_model.rotary_emb(sample, position_ids, layer_type)
-            for layer_type in self.model.model.language_model.unique_layer_types
+            layer_type: self.model.model.rotary_emb(sample, position_ids, layer_type)
+            for layer_type in self.model.model.unique_layer_types
         }
         mask_kwargs = {
-            "config": self.text_config,
+            "config": self.model.config,
             "inputs_embeds": sample,
             "attention_mask": None,
             "cache": None,
@@ -197,7 +197,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
 
     def _build_layer_inputs(self, batch_size=None):
         inputs = dict(self.kwargs)
-        layer_type = self.text_config.layer_types[self.current_layer_idx]
+        layer_type = self.model.config.layer_types[self.current_layer_idx]
         mask = self.causal_mask_mapping[layer_type]
         if mask is not None and batch_size is not None:
             mask = mask.expand(batch_size, *mask.shape[1:])
@@ -397,7 +397,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
     def _virtual_expert_linear(self, layer_idx, expert_id, projection):
         layer = self.get_layer_module(layer_idx)
         experts = layer.experts
-        hidden = int(self.text_config.hidden_size)
+        hidden = int(self.model.config.hidden_size)
         intermediate = self.fused_expert_intermediate_size
         if projection == "gate_proj":
             weight = experts.gate_up_proj.data[expert_id, :intermediate, :]
@@ -671,7 +671,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             layer_prefix, expert_id, projection = expert_match.groups()
             self._write_fused_expert_slice(layer_prefix, int(expert_id), projection, tensor)
             return
-        model_name = name
+        model_name = name.replace(".language_model", "")
         set_module_tensor_to_device(
             self.model,
             model_name,
@@ -681,7 +681,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         )
 
     def _write_fused_expert_slice(self, layer_prefix, expert_idx, proj_kind, tensor_value):
-        model_prefix = layer_prefix
+        model_prefix = layer_prefix.replace(".language_model", "")
         experts_path = f"{model_prefix}.experts"
         self._ensure_fused_expert_param_materialized(
             f"{experts_path}.gate_up_proj"
