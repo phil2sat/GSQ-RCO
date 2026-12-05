@@ -462,7 +462,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
             # when the final GGUF profile pins them to Q8_0.
             experts_only = os.environ.get("RCO_EXPERTS_ONLY", "0") == "1"
             if not experts_only:
-                non_expert_regex = rf"^(?!.*\.experts\\.)(?:{self.quantizable_modules})"
+                non_expert_regex = rf"^(?!.*\.experts\.)(?:{self.quantizable_modules})"
                 self._collect_handles(
                     block,
                     block_id,
