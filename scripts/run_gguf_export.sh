@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
+MODEL_DIR="${RCO_BUILD_DIR:-/models/gemma4-gsq-rco/rco-hf}"
+OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/models/gemma4-gsq-rco/gguf}"
+LLAMA_CPP_ROOT="${LLAMA_CPP_ROOT:-}"
+TENSOR_TYPES="${GGUF_TENSOR_TYPE_FILE:-$ROOT/configs/gemma4_26b_a4b.tensor-types.example}"
+SEQUENCE_LENGTH="${RCO_SEQUENCE_LENGTH:-512}"
+IMATRIX_TOKENS="${IMATRIX_TOKENS:-32768}"
+TARGET_SIZE="${GGUF_TARGET_SIZE:-13750MiB}"
+
+if [[ -z "$LLAMA_CPP_ROOT" ]]; then
+  echo "Set LLAMA_CPP_ROOT to your llama.cpp checkout." >&2
+  exit 2
+fi
+LLAMA_CPP_ROOT="$(cd "$LLAMA_CPP_ROOT" && pwd)"
+
+CONVERTER="${LLAMA_CPP_CONVERTER:-$LLAMA_CPP_ROOT/convert_hf_to_gguf.py}"
+IMATRIX_BIN="${LLAMA_IMATRIX_BIN:-$LLAMA_CPP_ROOT/build/bin/llama-imatrix}"
+QUANTIZE_BIN="${LLAMA_QUANTIZE_BIN:-$LLAMA_CPP_ROOT/build/bin/llama-quantize}"
+
+for path in "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" "$TENSOR_TYPES" "$CONVERTER" "$IMATRIX_BIN" "$QUANTIZE_BIN"; do
+  if [[ ! -e "$path" ]]; then
+    echo "Required file not found: $path" >&2
+    exit 2
+  fi
+done
+
+mkdir -p "$OUTPUT_DIR"
+BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
+PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
+IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
+FINAL_GGUF="${GGUF_OUTPUT:-$OUTPUT_DIR/gemma4-a4b-${TARGET_SIZE}.gguf}"
+
+if [[ "${FORCE:-0}" != "1" ]]; then
+  for path in "$BF16_GGUF" "$PROMPTS" "$IMATRIX" "$FINAL_GGUF"; do
+    if [[ -e "$path" ]]; then
+      echo "Output already exists: $path" >&2
+      echo "Set FORCE=1 to replace generated files." >&2
+      exit 2
+    fi
+  done
+fi
+
+if [[ "${FORCE:-0}" == "1" ]]; then
+  rm -f "$BF16_GGUF" "$PROMPTS" "$IMATRIX" "$FINAL_GGUF"
+fi
+
+echo "[1/4] Convert the RCO fake-quant BF16 checkpoint to GGUF."
+python "$CONVERTER" "$MODEL_DIR" --outfile "$BF16_GGUF" --outtype bf16
+
+echo "[2/4] Export prompts using the official RCO C4 loader."
+python "$ROOT/integration/export_rco_calibration.py" \
+  --rco-root "$ROOT/vendor/RCO" \
+  --model "$MODEL" \
+  --dataset c4 \
+  --tokens "$IMATRIX_TOKENS" \
+  --sequence-length "$SEQUENCE_LENGTH" \
+  --output "$PROMPTS"
+
+if [[ -z "${IMATRIX_FILE:-}" ]]; then
+  echo "[3/4] Build llama.cpp importance matrix."
+  "$IMATRIX_BIN" -m "$BF16_GGUF" -f "$PROMPTS" -o "$IMATRIX" -c "$SEQUENCE_LENGTH"
+else
+  echo "[3/4] Use supplied importance matrix: $IMATRIX"
+fi
+
+echo "[4/4] Quantize to the requested GGUF file-size budget."
+"$QUANTIZE_BIN" \
+  --imatrix "$IMATRIX" \
+  --tensor-type-file "$TENSOR_TYPES" \
+  --target-size "$TARGET_SIZE" \
+  "$BF16_GGUF" "$FINAL_GGUF"
+
+echo "GGUF output: $FINAL_GGUF"
+du -h "$FINAL_GGUF"
