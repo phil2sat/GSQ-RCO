@@ -560,6 +560,9 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         original_train_layer = trainer.train_layer
         trainer_class = trainer.__class__
 
+        dense_training_required = bool(trainer.quantizers)
+        dense_gptq_loss = getattr(trainer, "gptq_avg_loss", None)
+
         def train_layer_streamed(
             layer_name,
             train_all,
@@ -568,8 +571,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             layer_idx=None,
             num_layers=None,
         ):
-            dense_gptq_loss = getattr(trainer, "gptq_avg_loss", None)
-            if trainer.quantizers:
+            if dense_training_required:
                 original_train_layer(
                     layer_name,
                     train_all,
@@ -582,15 +584,15 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             expert_gptq_losses = []
             for expert_id in range(self.num_experts):
                 expert_trainer = trainer_class(self, config, self.dtype)
-                expert_loss = self._initialize_one_expert_gptq(
+                expert_trainer_loss = self._initialize_one_expert_gptq(
                     expert_trainer,
                     config,
                     logging_arg,
                     expert_id,
                     calibration_cache,
                 )
-                if expert_loss is not None:
-                    expert_gptq_losses.append(expert_loss)
+                if expert_trainer_loss is not None:
+                    expert_gptq_losses.append(expert_trainer_loss)
                 expert_trainer.train_layer(
                     layer_name,
                     train_all,
@@ -650,6 +652,12 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
     def _write_fused_expert_slice(self, layer_prefix, expert_idx, proj_kind, tensor_value):
         model_prefix = layer_prefix.replace(".language_model", "")
         experts_path = f"{model_prefix}.experts"
+        self._ensure_fused_expert_param_materialized(
+            f"{experts_path}.gate_up_proj"
+        )
+        self._ensure_fused_expert_param_materialized(
+            f"{experts_path}.down_proj"
+        )
         experts = self.model.get_submodule(experts_path)
         intermediate = self.fused_expert_intermediate_size
         with torch.no_grad():
