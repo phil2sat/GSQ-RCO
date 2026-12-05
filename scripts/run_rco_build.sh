@@ -29,6 +29,16 @@ if [[ ! -f "$ROOT/vendor/RCO/run_build_checkpoint.py" ]]; then
   exit 2
 fi
 
+python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+
+if [[ "${FORCE:-0}" == "1" ]]; then
+  rm -rf "$OUTPUT_DIR"
+elif [[ -d "$OUTPUT_DIR" ]] && find "$OUTPUT_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+  echo "Build output already exists: $OUTPUT_DIR" >&2
+  echo "Set FORCE=1 to replace it." >&2
+  exit 2
+fi
+
 mkdir -p "$OUTPUT_DIR"
 echo "Model: $MODEL"
 echo "RCO assignment: $SEARCH_JSON"
