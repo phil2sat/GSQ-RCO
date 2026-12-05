@@ -133,7 +133,13 @@ def main() -> int:
             "_text_config.max_position_embeddings"
         )
         if old in source:
-            target.write_text(source.replace(old, new, 1), encoding="utf-8")
+            source = source.replace(old, new, 1)
+            target.write_text(source, encoding="utf-8")
+        elif "_text_config = getattr(model.config, 'text_config', model.config)" not in source:
+            raise SystemExit(
+                "Unsupported upstream RCO run_quantize.py: could not locate the "
+                "Gemma 4 max-position-length compatibility anchor."
+            )
         runpy.run_path(str(target), run_name="__main__")
         return 0
 
