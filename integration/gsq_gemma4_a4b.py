@@ -1,0 +1,422 @@
+"""GSQ adapter for Gemma 4 A4B models with fused, layer-local MoE experts.
+
+This module is copied into the upstream GSQ checkout by patch_upstreams.py.
+It keeps the official GSQ GPTQ initialization and Gumbel trainer; it only
+adapts model traversal, routing, calibration, and fused-checkpoint I/O.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+import re
+from typing import Dict, Optional
+
+import torch
+import torch.nn.functional as F
+from accelerate.utils import set_module_tensor_to_device
+from safetensors.torch import load_file as safe_load_file
+
+from src.models.gemma4 import Gemma4Wrapper
+from src.prior.gptq import GPTQ, rtn_quantize
+from src.prior.quant import Quantizer
+from src.utils.progress_reporter import report_gptq_calib, report_gptq_linear
+
+
+class Gemma4A4BWrapper(Gemma4Wrapper):
+    """Gemma 4 text wrapper with routed, fused experts quantized by upstream GSQ."""
+
+    _EXPERT_NAME = re.compile(
+        r"^(model(?:\.language_model)?\.layers\.\d+)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)$"
+    )
+
+    def __init__(self, model_name, tokenizer, batch_size, seqlen, device, dtype):
+        super().__init__(model_name, tokenizer, batch_size, seqlen, device, dtype)
+        cfg = self.model.config
+        self.layer_prefix = "model.language_model.layers"
+        self.num_layers = len(self.model.model.layers)
+        self.num_experts = int(getattr(cfg, "num_experts", 0) or 0)
+        self.fused_expert_intermediate_size = int(getattr(cfg, "moe_intermediate_size", 0) or 0)
+        self.is_moe = self.num_experts > 0
+        self.fused_experts = self.is_moe
+        if self.is_moe and not self.fused_expert_intermediate_size:
+            raise ValueError("Gemma 4 A4B config is missing moe_intermediate_size.")
+        if getattr(cfg, "hidden_size_per_layer_input", 0):
+            raise NotImplementedError(
+                "Gemma 4 A4B with non-zero hidden_size_per_layer_input (PLE) "
+                "needs per-layer PLE capture before GSQ can be run safely."
+            )
+        if self.is_moe and self.world_size != 1:
+            raise NotImplementedError(
+                "This Gemma 4 A4B adapter currently requires one GPU process. "
+                "Use one ROCm device; distributed expert sharding is not enabled."
+            )
+
+    def get_layer_module(self, idx):
+        return self.model.model.layers[idx]
+
+    def _layer_prefixes(self, layer_name):
+        layer_idx = int(layer_name.split(".")[-1])
+        base = f"{self.layer_prefix}.{layer_idx}"
+        non_mlp = [
+            f"{base}.input_layernorm",
+            f"{base}.self_attn",
+            f"{base}.post_attention_layernorm",
+            f"{base}.pre_feedforward_layernorm",
+            f"{base}.post_feedforward_layernorm",
+            f"{base}.layer_scalar",
+            f"{base}.mlp",
+        ]
+        result = {"non_mlp": non_mlp, "mlp": []}
+        layer = self.get_layer_module(layer_idx)
+        if bool(getattr(layer, "enable_moe_block", False)):
+            non_mlp.extend(
+                [
+                    f"{base}.router",
+                    f"{base}.pre_feedforward_layernorm_2",
+                    f"{base}.post_feedforward_layernorm_1",
+                    f"{base}.post_feedforward_layernorm_2",
+                ]
+            )
+            result["mlp"] = [f"{base}.experts"]
+            result["mlp_offload_params"] = [
+                f"{base}.experts.gate_up_proj",
+                f"{base}.experts.down_proj",
+            ]
+        return result
+
+    def _build_layer_inputs(self, batch_size=None):
+        inputs = dict(self.kwargs)
+        layer_type = self.model.config.layer_types[self.current_layer_idx]
+        mask = self.causal_mask_mapping[layer_type]
+        if mask is not None and batch_size is not None:
+            mask = mask.expand(batch_size, *mask.shape[1:])
+        inputs["attention_mask"] = mask
+        position_embeddings = self.position_embeddings[layer_type]
+        if batch_size is not None:
+            position_embeddings = tuple(
+                value.expand(batch_size, *value.shape[1:]) for value in position_embeddings
+            )
+        inputs["position_embeddings"] = position_embeddings
+        inputs["shared_kv_states"] = {}
+        return inputs
+
+    def get_mlp_input(self, batch):
+        layer = self.get_layer_module(self.current_layer_idx)
+        kwargs = self._build_layer_inputs(batch.shape[0])
+        hidden = layer.input_layernorm(batch)
+        hidden, _ = layer.self_attn(hidden, **kwargs)
+        hidden = layer.post_attention_layernorm(hidden)
+        return hidden + batch
+
+    @staticmethod
+    def _weight(weights, name, fallback):
+        if weights is None or name not in weights:
+            return fallback
+        value = weights[name]
+        if isinstance(value, tuple):
+            value = value[0]
+        return value
+
+    def _dense_mlp(self, layer, residual, weights=None):
+        prefix = f"{self.get_current_layer()}.mlp"
+        mlp = layer.mlp
+        x = layer.pre_feedforward_layernorm(residual)
+        gate = F.linear(
+            x,
+            self._weight(weights, f"{prefix}.gate_proj", mlp.gate_proj.weight),
+            getattr(mlp.gate_proj, "bias", None),
+        )
+        up = F.linear(
+            x,
+            self._weight(weights, f"{prefix}.up_proj", mlp.up_proj.weight),
+            getattr(mlp.up_proj, "bias", None),
+        )
+        hidden = mlp.act_fn(gate) * up
+        return F.linear(
+            hidden,
+            self._weight(weights, f"{prefix}.down_proj", mlp.down_proj.weight),
+            getattr(mlp.down_proj, "bias", None),
+        )
+
+    def _expert_moe(self, layer, residual, weights=None):
+        prefix = self.get_current_layer()
+        flat = residual.reshape(-1, residual.shape[-1])
+        expert_input = layer.pre_feedforward_layernorm_2(flat)
+        _, top_weights, top_indices = layer.router(flat)
+        token_ids = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(top_indices.shape[-1])
+        expert_ids = top_indices.reshape(-1)
+        route_weights = top_weights.reshape(-1).to(expert_input.dtype)
+        output = torch.zeros_like(expert_input)
+        intermediate = self.fused_expert_intermediate_size
+        fused = layer.experts
+
+        for expert_id_tensor in torch.unique(expert_ids, sorted=True):
+            expert_id = int(expert_id_tensor.item())
+            selected = expert_ids == expert_id
+            token_idx = token_ids[selected]
+            x = expert_input.index_select(0, token_idx)
+            expert_prefix = f"{prefix}.experts.{expert_id}"
+
+            gate_fallback = fused.gate_up_proj[expert_id, :intermediate, :]
+            up_fallback = fused.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
+            down_fallback = fused.down_proj[expert_id, :, :]
+
+            gate_weight = self._weight(weights, f"{expert_prefix}.gate_proj", gate_fallback)
+            up_weight = self._weight(weights, f"{expert_prefix}.up_proj", up_fallback)
+            down_weight = self._weight(weights, f"{expert_prefix}.down_proj", down_fallback)
+
+            gate = F.linear(x, gate_weight)
+            up = F.linear(x, up_weight)
+            hidden = fused.act_fn(gate) * up
+            expert_output = F.linear(hidden, down_weight)
+            expert_output = expert_output * route_weights[selected].unsqueeze(-1)
+            output.index_add_(0, token_idx, expert_output.to(output.dtype))
+
+        return layer.post_feedforward_layernorm_2(output).reshape_as(residual)
+
+    def _feedforward(self, residual, weights=None):
+        layer = self.get_layer_module(self.current_layer_idx)
+        dense_output = self._dense_mlp(layer, residual, weights)
+        if bool(getattr(layer, "enable_moe_block", False)):
+            dense_output = layer.post_feedforward_layernorm_1(dense_output)
+            expert_output = self._expert_moe(layer, residual, weights)
+            combined = dense_output + expert_output
+        else:
+            combined = dense_output
+        combined = layer.post_feedforward_layernorm(combined)
+        return (residual + combined) * layer.layer_scalar
+
+    def get_mlp_output(self, mlp_input_batch):
+        return self._feedforward(mlp_input_batch)
+
+    def calculate_mse(
+        self,
+        batch,
+        quantized_weights,
+        self_attn=False,
+        validation=False,
+        accumulation_steps=1,
+    ):
+        if self_attn:
+            return super().calculate_mse(
+                batch,
+                quantized_weights,
+                self_attn=True,
+                validation=validation,
+                accumulation_steps=accumulation_steps,
+            )
+        with torch.no_grad():
+            reference = self._feedforward(batch, None)
+        quantized = self._feedforward(batch, quantized_weights)
+        loss = self.loss_fn(quantized, reference)
+        if not validation:
+            (loss / accumulation_steps).backward()
+        return loss.item()
+
+    def _virtual_expert_linear(self, layer_idx, expert_id, projection):
+        layer = self.get_layer_module(layer_idx)
+        experts = layer.experts
+        hidden = int(self.model.config.hidden_size)
+        intermediate = self.fused_expert_intermediate_size
+        if projection == "gate_proj":
+            weight = experts.gate_up_proj.data[expert_id, :intermediate, :]
+            in_features, out_features = hidden, intermediate
+        elif projection == "up_proj":
+            weight = experts.gate_up_proj.data[expert_id, intermediate : 2 * intermediate, :]
+            in_features, out_features = hidden, intermediate
+        elif projection == "down_proj":
+            weight = experts.down_proj.data[expert_id, :, :]
+            in_features, out_features = intermediate, hidden
+        else:
+            raise ValueError(f"Unknown expert projection: {projection}")
+        linear = torch.nn.Linear(
+            in_features,
+            out_features,
+            bias=False,
+            device=weight.device,
+            dtype=weight.dtype,
+        )
+        linear.weight = torch.nn.Parameter(weight, requires_grad=False)
+        return linear
+
+    @torch.no_grad()
+    def _collect_expert_calibration(self, gpt_all):
+        layer = self.get_layer_module(self.current_layer_idx)
+        hidden_batches = []
+        route_batches = []
+        total = gpt_all["input"].shape[0]
+        for index in range(total):
+            raw = gpt_all["input"][index : index + 1].to(self.device)
+            residual = self.get_mlp_input(raw)
+            flat = residual.reshape(-1, residual.shape[-1])
+            expert_input = layer.pre_feedforward_layernorm_2(flat)
+            _, _, route_indices = layer.router(flat)
+            hidden_batches.append(expert_input.detach().cpu())
+            route_batches.append(route_indices.detach().cpu())
+            if self.rank == 0 and (index + 1) % max(1, total // self.calib_report_divisor) == 0:
+                report_gptq_calib(index + 1, total, 0.0)
+        return hidden_batches, route_batches
+
+    def _initialize_expert_gptq(self, trainer, gpt_all, config, logging):
+        layer = self.get_layer_module(self.current_layer_idx)
+        layer_key = self.get_current_layer()
+        hidden_batches, route_batches = self._collect_expert_calibration(gpt_all)
+        gptq_losses = []
+        for expert_id in range(self.num_experts):
+            names = {
+                projection: f"{layer_key}.experts.{expert_id}.{projection}"
+                for projection in ("gate_proj", "up_proj", "down_proj")
+            }
+            linears = {
+                projection: self._virtual_expert_linear(self.current_layer_idx, expert_id, projection)
+                for projection in ("gate_proj", "up_proj", "down_proj")
+            }
+            handles = {
+                projection: GPTQ(linear, names[projection], config, self.device, self.dtype)
+                for projection, linear in linears.items()
+            }
+            for projection, handle in handles.items():
+                if config.gptq.wbits < 16:
+                    handle.quantizer = Quantizer()
+                    handle.quantizer.configure(
+                        config.gptq.wbits,
+                        perchannel=True,
+                        sym=config.gptq.sym,
+                        mse=True,
+                        trits=config.gptq.trits,
+                    )
+
+            routed_tokens = 0
+            for hidden_cpu, routes_cpu in zip(hidden_batches, route_batches):
+                selected = (routes_cpu == expert_id).any(dim=-1).nonzero(as_tuple=True)[0]
+                if selected.numel() == 0:
+                    continue
+                x = hidden_cpu.index_select(0, selected).to(self.device)
+                gate = F.linear(x, linears["gate_proj"].weight)
+                up = F.linear(x, linears["up_proj"].weight)
+                activated = layer.experts.act_fn(gate) * up
+                down = F.linear(activated, linears["down_proj"].weight)
+                handles["gate_proj"].add_batch(x, gate)
+                handles["up_proj"].add_batch(x, up)
+                handles["down_proj"].add_batch(activated, down)
+                routed_tokens += int(selected.numel())
+
+            if routed_tokens == 0:
+                raise RuntimeError(
+                    f"Expert {expert_id} received no calibration tokens. "
+                    "Increase data.num_samples or change the official GSQ calibration dataset."
+                )
+
+            for projection in ("gate_proj", "up_proj", "down_proj"):
+                name = names[projection]
+                handle = handles[projection]
+                if self.world_size > 1:
+                    handle.sync_H(self.world_size)
+                quantized, scales = handle.fasterquant(
+                    logging.logger if logging is not None else None,
+                    percdamp=config.gptq.percdamp,
+                    blocksize=config.gptq.blocksize,
+                    groupsize=config.gptq.groupsize,
+                    static_groups=config.gptq.static_groups,
+                    prunen=config.gptq.prunen,
+                    prunem=config.gptq.prunem,
+                )
+                if hasattr(handle, "last_gptq_loss"):
+                    gptq_losses.append(handle.last_gptq_loss)
+                trainer.setup_layer_training(name, quantized, scales)
+                handle.free()
+                del handles[projection]
+            del handles, linears
+            if self.rank == 0 and (expert_id + 1) % 8 == 0:
+                print(f"  GSQ expert GPTQ initialization: {expert_id + 1}/{self.num_experts}", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        del hidden_batches, route_batches
+        if gptq_losses:
+            trainer.gptq_avg_loss = sum(gptq_losses) / len(gptq_losses)
+
+    def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):
+        if is_attn:
+            return super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=True)
+        layer = self.get_layer_module(self.current_layer_idx)
+        if not bool(getattr(layer, "enable_moe_block", False)):
+            return super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=False)
+        if not config.quantization.gsq_enabled:
+            raise NotImplementedError(
+                "Gemma 4 A4B currently requires GSQ Gumbel refinement. "
+                "The GPTQ-only save path in upstream GSQ does not preserve this model's separate dense+MoE branches."
+            )
+        if config.gptq.groupsize != config.quantization.groupsize:
+            raise ValueError(
+                "For Gemma 4 A4B, set gptq.groupsize and quantization.groupsize to the same value."
+            )
+        super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=False)
+        self._initialize_expert_gptq(trainer, gpt_all, config, logging)
+
+    def _restore_tensor(self, name, tensor):
+        if name.endswith(".weight_packed"):
+            base = name[: -len(".weight_packed")]
+            packed = {
+                "weight_packed": tensor,
+                "weight_scale": self._current_file[f"{base}.weight_scale"],
+                "weight_shape": self._current_file[f"{base}.weight_shape"],
+            }
+            tensor = self.compressor.decompress(
+                packed,
+                self.quantization_config.config_groups.group_0,
+            )["weight"]
+            name = base + ".weight"
+        if name.endswith(".weight_scale") or name.endswith(".weight_shape") or name.endswith("inv_freq"):
+            return
+        expert_match = self._EXPERT_NAME.match(name.rsplit(".weight", 1)[0])
+        if expert_match:
+            layer_prefix, expert_id, projection = expert_match.groups()
+            self._write_fused_expert_slice(layer_prefix, int(expert_id), projection, tensor)
+            return
+        model_name = name.replace(".language_model", "")
+        set_module_tensor_to_device(
+            self.model,
+            model_name,
+            self.device,
+            value=tensor.to(self.device),
+            dtype=tensor.dtype,
+        )
+
+    def _write_fused_expert_slice(self, layer_prefix, expert_idx, proj_kind, tensor_value):
+        model_prefix = layer_prefix.replace(".language_model", "")
+        experts_path = f"{model_prefix}.experts"
+        experts = self.model.get_submodule(experts_path)
+        intermediate = self.fused_expert_intermediate_size
+        with torch.no_grad():
+            value = tensor_value.to(device=self.device, dtype=experts.gate_up_proj.dtype)
+            if proj_kind == "gate_proj":
+                experts.gate_up_proj.data[expert_idx, :intermediate, :].copy_(value)
+            elif proj_kind == "up_proj":
+                experts.gate_up_proj.data[expert_idx, intermediate : 2 * intermediate, :].copy_(value)
+            elif proj_kind == "down_proj":
+                experts.down_proj.data[expert_idx, :, :].copy_(value)
+            else:
+                raise ValueError(f"Unsupported fused expert projection: {proj_kind}")
+
+    def load_from_disc(self, layer_name):
+        prefixes = self._layer_prefixes(layer_name)
+        file_prefixes = list(prefixes["non_mlp"])
+        files = []
+        for prefix in file_prefixes:
+            files.append((prefix, os.path.join(self.save_dir, prefix.replace(".", "_") + ".safetensors")))
+        layer = self.get_layer_module(self.current_layer_idx)
+        if bool(getattr(layer, "enable_moe_block", False)):
+            base = f"{self.layer_prefix}.{self.current_layer_idx}.experts"
+            for expert_id in range(self.num_experts):
+                prefix = f"{base}.{expert_id}"
+                files.append((prefix, os.path.join(self.save_dir, prefix.replace(".", "_") + ".safetensors")))
+        for prefix, path in files:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Missing GSQ layer shard: {path}")
+            self._current_file = safe_load_file(path, device="cpu")
+            for name, tensor in self._current_file.items():
+                self._restore_tensor(name, tensor)
+            self._current_file = None
+        torch.cuda.empty_cache()
