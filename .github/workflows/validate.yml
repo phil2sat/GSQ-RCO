@@ -1,0 +1,33 @@
+name: Validate integration sources
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile Python sources
+        run: python -m compileall -q integration
+      - name: Validate shell syntax
+        run: |
+          bash -n bootstrap.sh
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+      - name: Validate GGUF tensor override format
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          path = Path("configs/gemma4_26b_a4b.tensor-types.example")
+          lines = [line.strip() for line in path.read_text().splitlines() if line.strip()]
+          assert lines, "Tensor type file is empty"
+          assert all("=" in line for line in lines), "Invalid tensor type entry"
+          assert all(line.rsplit("=", 1)[1] in {"F32", "Q8_0"} for line in lines)
+          print(f"Validated {len(lines)} tensor type overrides")
+          PY
