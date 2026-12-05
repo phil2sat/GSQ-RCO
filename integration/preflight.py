@@ -134,8 +134,16 @@ def main() -> int:
         print(f"GPU: {properties.name}")
         print(f"VRAM: {memory_gib:.2f} GiB")
         print(f"HIP: {torch.version.hip}")
-        if not torch.cuda.is_bf16_supported():
-            fail("The selected GPU/runtime does not report BF16 support.")
+        try:
+            test_input = torch.randn((16, 2816), device="cuda", dtype=torch.bfloat16)
+            test_weight = torch.randn((32, 2816), device="cuda", dtype=torch.bfloat16)
+            test_output = torch.nn.functional.linear(test_input, test_weight)
+            if not torch.isfinite(test_output).all():
+                fail("BF16 linear smoke test produced non-finite values.")
+            del test_input, test_weight, test_output
+            torch.cuda.empty_cache()
+        except Exception as error:
+            fail(f"BF16 linear smoke test failed: {type(error).__name__}: {error}")
 
     print("Preflight: PASS")
     return 0
