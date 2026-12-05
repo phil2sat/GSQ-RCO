@@ -237,16 +237,41 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
     def get_mlp_input_all(self, data_all):
         num_samples = data_all["input"].shape[0]
         num_batches = (num_samples + self.batch_size - 1) // self.batch_size
-        shared_states = data_all.get("_shared_kv_states", [])
+        shared_states = data_all.setdefault("_shared_kv_states", [{} for _ in range(num_batches)])
         try:
             for batch_idx in range(num_batches):
                 start_idx = batch_idx * self.batch_size
                 end_idx = min((batch_idx + 1) * self.batch_size, num_samples)
-                self._active_shared_kv_states = (
-                    shared_states[batch_idx] if batch_idx < len(shared_states) else {}
-                )
+                self._active_shared_kv_states = shared_states[batch_idx]
                 batch = data_all["input"][start_idx:end_idx].to(self.device)
-                data_all["input"][start_idx:end_idx] = self.get_mlp_input(batch).detach().cpu()
+                output = self.get_mlp_input(batch)
+                data_all["input"][start_idx:end_idx] = output.detach().cpu()
+                shared_states[batch_idx] = self._copy_shared_kv_states(
+                    self._active_shared_kv_states
+                )
+        finally:
+            self._active_shared_kv_states = None
+
+    @torch.no_grad()
+    def get_layer_activations(self, data_all):
+        layer = self.get_layer_module(self.current_layer_idx)
+        num_samples = data_all["input"].shape[0]
+        num_batches = (num_samples + self.batch_size - 1) // self.batch_size
+        shared_states = data_all.setdefault("_shared_kv_states", [{} for _ in range(num_batches)])
+        try:
+            for batch_idx in range(num_batches):
+                start_idx = batch_idx * self.batch_size
+                end_idx = min((batch_idx + 1) * self.batch_size, num_samples)
+                self._active_shared_kv_states = shared_states[batch_idx]
+                batch = data_all["input"][start_idx:end_idx].to(self.device)
+                layer_inputs = self._build_layer_inputs(batch.shape[0])
+                output = layer(batch, **layer_inputs)
+                if isinstance(output, tuple):
+                    output = output[0]
+                data_all["input"][start_idx:end_idx] = output.detach().cpu()
+                shared_states[batch_idx] = self._copy_shared_kv_states(
+                    layer_inputs["shared_kv_states"]
+                )
         finally:
             self._active_shared_kv_states = None
 
@@ -255,6 +280,11 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         kwargs = self._build_layer_inputs(batch.shape[0])
         hidden = layer.input_layernorm(batch)
         hidden, _ = layer.self_attn(hidden, **kwargs)
+        if self._active_shared_kv_states is not None:
+            self._active_shared_kv_states.clear()
+            self._active_shared_kv_states.update(
+                self._copy_shared_kv_states(kwargs["shared_kv_states"])
+            )
         hidden = layer.post_attention_layernorm(hidden)
         return hidden + batch
 
