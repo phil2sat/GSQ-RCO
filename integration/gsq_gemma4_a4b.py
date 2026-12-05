@@ -210,12 +210,15 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
 
         shared = self._active_shared_kv_states
         if shared is None and self._gpt_shared_state_queue is not None:
-            batch_index = self._gpt_shared_state_cursor
+            sample_cursor = self._gpt_shared_state_cursor
             self._gpt_shared_state_cursor += 1
-            shared = (
+            batch_index = sample_cursor // self.batch_size
+            local_index = sample_cursor % self.batch_size
+            captured = (
                 self._gpt_shared_state_queue[batch_index]
                 if batch_index < len(self._gpt_shared_state_queue) else {}
             )
+            shared = self._slice_shared_kv_states(captured, local_index)
         if shared is None:
             shared = self.kwargs.get("shared_kv_states", {})
         inputs["shared_kv_states"] = {
