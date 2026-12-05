@@ -8,6 +8,24 @@ import shutil
 from pathlib import Path
 
 
+def patch_layer_scalar_save(source: str) -> str:
+    """Fix upstream's layer-scalar save path without changing other prefixes."""
+    old = '''            if "layer_scalar" in pfx:
+                to_save = {}
+                to_save[pfx] = current_layer.layer_scalar
+'''
+    new = '''            if "layer_scalar" in pfx:
+                current_layer = self.get_layer_module(self.current_layer_idx)
+                to_save = {}
+                to_save[pfx] = current_layer.layer_scalar
+'''
+    if new in source:
+        return source
+    if old not in source:
+        raise SystemExit("Could not locate the upstream Gemma 4 layer_scalar save block.")
+    return source.replace(old, new, 1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gsq", type=Path, required=True, help="Path to the official IST-DASLab/GSQ checkout.")
@@ -22,6 +40,12 @@ def main() -> int:
     target = root / "src" / "models" / "gemma4_a4b.py"
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(args.adapter, target)
+
+    gemma4_py = root / "src" / "models" / "gemma4.py"
+    gemma4_source = gemma4_py.read_text(encoding="utf-8")
+    patched_gemma4_source = patch_layer_scalar_save(gemma4_source)
+    if patched_gemma4_source != gemma4_source:
+        gemma4_py.write_text(patched_gemma4_source, encoding="utf-8")
 
     source = main_py.read_text(encoding="utf-8")
     marker = "elif 'gemma-4-31b' in name_lower:"
