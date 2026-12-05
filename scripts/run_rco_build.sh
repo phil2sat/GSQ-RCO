@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
+DATA_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
+OUTPUT_DIR="${RCO_BUILD_DIR:-/models/gemma4-gsq-rco/rco-hf}"
+SEARCH_JSON="${RCO_ASSIGNMENT_JSON:-}"
+
+if [[ -z "$SEARCH_JSON" ]]; then
+  mapfile -t RESULTS < <(
+    find "$DATA_DIR" -maxdepth 1 -type f -name 'projected_gumbel_*.json' -printf '%T@ %p\n' 2>/dev/null \
+      | sort -nr | awk 'NR == 1 { $1=""; sub(/^ /, ""); print }'
+  )
+  if [[ "${#RESULTS[@]}" -eq 0 ]]; then
+    echo "No RCO search JSON found in $DATA_DIR. Run scripts/run_rco_search.sh first." >&2
+    exit 2
+  fi
+  SEARCH_JSON="${RESULTS[0]}"
+fi
+
+if [[ ! -f "$SEARCH_JSON" ]]; then
+  echo "RCO assignment not found: $SEARCH_JSON" >&2
+  exit 2
+fi
+if [[ ! -f "$ROOT/vendor/RCO/run_build_checkpoint.py" ]]; then
+  echo "Missing upstream RCO checkout. Run ./bootstrap.sh first." >&2
+  exit 2
+fi
+
+mkdir -p "$OUTPUT_DIR"
+echo "Model: $MODEL"
+echo "RCO assignment: $SEARCH_JSON"
+echo "Output HF checkpoint: $OUTPUT_DIR"
+
+exec python "$ROOT/vendor/RCO/run_build_checkpoint.py" quant \
+  --model "$MODEL" \
+  --config "$SEARCH_JSON" \
+  --layer-dir "$DATA_DIR" \
+  --output "$OUTPUT_DIR" \
+  --format fake-quant \
+  --group-size 64 \
+  --symmetric \
+  --no-quant-config
