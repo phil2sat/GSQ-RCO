@@ -317,7 +317,29 @@ class Gemma4Quantizer(UpstreamQuantizer):
         self._calibration_bitwidth = calibration_bitwidth
 
         blocks = self._get_submodule(self.block_modules)
-        pre_blocks = [self._get_submodule(name) for name in self.pre_block_modules]
+        language_model = self._language_model()
+        pre_block_names = list(self.pre_block_modules)
+        pre_block_names.append("model.language_model.rotary_emb")
+        if getattr(language_model, "hidden_size_per_layer_input", 0):
+            pre_block_names.extend(
+                [
+                    "model.language_model.embed_tokens_per_layer",
+                    "model.language_model.per_layer_model_projection",
+                    "model.language_model.per_layer_projection_norm",
+                ]
+            )
+        pre_blocks = []
+        seen_pre_blocks = set()
+        for name in pre_block_names:
+            if name in seen_pre_blocks:
+                continue
+            seen_pre_blocks.add(name)
+            try:
+                pre_blocks.append(self._get_submodule(name))
+            except AttributeError:
+                # Optional Gemma 4 PLE modules are absent when PLE is disabled.
+                if name in self.pre_block_modules:
+                    raise
         if not blocks:
             raise RuntimeError(f"No decoder blocks found at {self.block_modules!r}.")
 
