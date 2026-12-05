@@ -94,7 +94,6 @@ echo "GGUF output: $FINAL_GGUF"
 du -h "$FINAL_GGUF"
 
 if [[ "${CLEAN_INTERMEDIATES:-1}" == "1" ]]; then
-  echo "Removing the large HF and BF16 conversion intermediates."
+  echo "Removing the large BF16 GGUF conversion intermediate."
   rm -f "$BF16_GGUF"
-  rm -rf "$MODEL_DIR"
 fi
