@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -137,9 +138,41 @@ def main() -> int:
         return 0
 
     import grouping as grouping_module
+    import models as models_module
+    import torch
     import unfuse as unfuse_module
 
     _patch_grouping(grouping_module)
+
+    original_load_model = models_module.load_model
+
+    def load_model_with_single_gpu_offload(
+        model_path,
+        dtype="bfloat16",
+        device_map="balanced",
+        max_memory=None,
+        offload_folder=None,
+    ):
+        if (
+            torch.cuda.device_count() == 1
+            and device_map not in (None, "single")
+            and max_memory is None
+        ):
+            gpu_gb = float(os.environ.get("RCO_GPU_MEMORY_GB", "12"))
+            cpu_gb = float(os.environ.get("RCO_CPU_MEMORY_GB", "80"))
+            max_memory = {
+                0: int(gpu_gb * 1024**3),
+                "cpu": int(cpu_gb * 1024**3),
+            }
+        return original_load_model(
+            model_path,
+            dtype=dtype,
+            device_map=device_map,
+            max_memory=max_memory,
+            offload_folder=offload_folder,
+        )
+
+    models_module.load_model = load_model_with_single_gpu_offload
 
     def unfuse_gemma4_model(model):
         if getattr(model.config, "model_type", None) != "gemma4":
