@@ -3,9 +3,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
-LAYER_DIR="${RCO_SAVE_DIR:-$ROOT/runtime/rco}"
-OUTPUT_DIR="${RCO_SEARCH_DIR:-$ROOT/runtime/rco-search}"
+LAYER_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
+OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"
 mkdir -p "$OUTPUT_DIR"
+
+if [[ ! -f "$ROOT/vendor/RCO/rco_search_quant.py" ]]; then
+  echo "Missing upstream RCO checkout. Run ./bootstrap.sh first." >&2
+  exit 2
+fi
 
 exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" search \
   --model "$MODEL" \
