@@ -98,7 +98,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 value.expand(batch_size, *value.shape[1:]) for value in position_embeddings
             )
         inputs["position_embeddings"] = position_embeddings
-        inputs["shared_kv_states"] = {}
+        inputs.setdefault("shared_kv_states", {})
         return inputs
 
     def get_mlp_input(self, batch):
