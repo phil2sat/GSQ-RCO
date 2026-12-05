@@ -4,7 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 GSQ="$ROOT/vendor/GSQ"
-export GSQ_RUNTIME="${GSQ_RUNTIME:-/models/gemma4-gsq-rco}"\nexport HF_HOME="${HF_HOME:-/daten/huggingface}"\nexport HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"\nexport TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
+export GSQ_RUNTIME="${GSQ_RUNTIME:-/models/gemma4-gsq-rco}"
+export HF_HOME="${HF_HOME:-/daten/huggingface}"
+export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
+export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 mkdir -p "$GSQ_RUNTIME"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode gsq
