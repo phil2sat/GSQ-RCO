@@ -22,7 +22,7 @@ def _patch_grouping(grouping_module) -> None:
         if not group_patterns:
             return [LayerGroup(i, [name], name) for i, name in enumerate(layer_names)]
 
-        block_pattern = re.compile(r"model\\.language_model\\.layers\\.(\\d+)\\.")
+        block_pattern = re.compile(r"model\.language_model\.layers\.(\d+)\.")
         grouped = {}
         ungrouped = []
         for name in layer_names:
@@ -57,7 +57,7 @@ def _patch_grouping(grouping_module) -> None:
         if not any(".language_model.layers." in name for name in layer_names):
             return original_moe(layer_names, extra_group_patterns)
         expert_pattern = re.compile(
-            r"model\\.language_model\\.layers\\.(\\d+)\\.experts\\.(\\d+)\\."
+            r"model\.language_model\.layers\.(\d+)\.experts\.(\d+)\."
         )
         expert_groups = {}
         non_experts = []
