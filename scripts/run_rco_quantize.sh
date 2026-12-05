@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
+SAVE_DIR="${RCO_SAVE_DIR:-$ROOT/runtime/rco}"
+mkdir -p "$SAVE_DIR"
+
+if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
+  echo "Missing RCO adapter. Run ./bootstrap.sh first." >&2
+  exit 2
+fi
+
+exec torchrun --standalone --nnodes=1 --nproc_per_node=1 \
+  "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
+  --model_name_or_path "$MODEL" \
+  --tokenizer_name "$MODEL" \
+  --quantizable_modules '.*(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)$' \
+  --pre_block_modules model.language_model.embed_tokens \
+  --block_modules model.language_model.layers \
+  --post_block_modules model.language_model.norm lm_head \
+  --calibration_data c4 \
+  --calibration_tokens "${RCO_CALIBRATION_TOKENS:-262144}" \
+  --calibration_sequence_length "${RCO_SEQUENCE_LENGTH:-512}" \
+  --bitwidth_options 3 4 5 8 \
+  --calibration_bitwidth 4 \
+  --group_size 64 \
+  --rel_damp 0.01 \
+  --block_size 128 \
+  --sym --perchannel \
+  --dtype bfloat16 \
+  --low_cpu_mem_usage \
+  --attn_implementation sdpa \
+  --cpu_offload_modules \
+  --cpu_offload_activations \
+  --verbose \
+  --save_dir "$SAVE_DIR"
