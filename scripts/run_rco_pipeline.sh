@@ -24,6 +24,4 @@ bash "$ROOT/scripts/run_rco_build.sh"
 echo "[4/4] Convert to GGUF with importance-matrix guided target sizing"
 bash "$ROOT/scripts/run_gguf_export.sh"
 
-printf '
-RCO pipeline completed. GGUF output directory: %s
-' "$GGUF_OUTPUT_DIR"
+printf '\nRCO pipeline completed. Final GGUF: %s\n' "${GGUF_OUTPUT:-/models/gemma4-gsq-rco/gemma4-a4b-${GGUF_TARGET_SIZE:-13750MiB}.gguf}"
