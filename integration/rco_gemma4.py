@@ -314,7 +314,9 @@ class Gemma4Quantizer(UpstreamQuantizer):
         layer_prefix = f"{self.block_modules}.{block_id}."
         layers = select_layers(self.model, layer_prefix, regex, LINEAR_LAYERS)
         if not layers:
-            return
+            raise RuntimeError(
+                f"No RCO linear layers matched {regex!r} in decoder block {block_id}."
+            )
 
         handles, hooks = self._prepare_hooks_and_handles(bitwidth_options, layers)
         calibration_shared_states = [dict(state) for state in shared_states]
@@ -476,7 +478,10 @@ class Gemma4Quantizer(UpstreamQuantizer):
                         self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
                     )
                     if not expert_layers:
-                        continue
+                        raise RuntimeError(
+                            f"No RCO linear layers found for expert {expert_id} "
+                            f"in decoder block {block_id}."
+                        )
                     handles, hooks = self._prepare_hooks_and_handles(
                         bitwidth_options, expert_layers
                     )
