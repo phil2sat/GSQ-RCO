@@ -177,8 +177,13 @@ def patch_model_utils(model_utils_module) -> None:
 
     def get_lm_logits(hidden_states, model):
         if model.config.model_type == "gemma4":
+            text_config = getattr(model.config, "text_config", model.config)
             hidden_states = model.model.language_model.norm(hidden_states)
-            return model.lm_head(hidden_states)
+            logits = model.lm_head(hidden_states)
+            softcap = getattr(text_config, "final_logit_softcapping", None)
+            if softcap is not None:
+                logits = torch.tanh(logits / softcap) * softcap
+            return logits
         return original["get_lm_logits"](hidden_states, model)
 
     def get_hidden_size(model):
@@ -376,12 +381,21 @@ class Gemma4Quantizer(UpstreamQuantizer):
         finally:
             blocks[0] = collector.module
 
-        input_args = collector.input_args
-        if len(input_args) != len(token_batches):
+        captured_args = collector.input_args
+        if len(captured_args) != len(token_batches):
             raise RuntimeError(
-                f"Gemma 4 calibration capture mismatch: got {len(input_args)} "
+                f"Gemma 4 calibration capture mismatch: got {len(captured_args)} "
                 f"block inputs for {len(token_batches)} token batches."
             )
+
+        # Gemma4TextModel passes per_layer_input as the second positional
+        # decoder-layer argument. It is rebuilt from input_ids below, so keep
+        # only hidden_states to avoid passing per_layer_input twice.
+        input_args = []
+        for captured in captured_args:
+            if not captured:
+                raise RuntimeError("Gemma 4 input collector captured no hidden_states.")
+            input_args.append((captured[0],))
 
         metadata = []
         for sample_idx, token_ids in enumerate(token_batches):
