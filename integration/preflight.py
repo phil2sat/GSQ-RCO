@@ -28,7 +28,6 @@ REQUIRED_PACKAGES = (
     "transformers",
     "accelerate",
     "safetensors",
-    "compressed-tensors",
     "datasets",
 )
 
@@ -112,8 +111,12 @@ def main() -> int:
     print(f"PLE input size: {ple_size}")
     print("Fused expert and router checkpoint tensors: OK")
 
+    required_packages = list(REQUIRED_PACKAGES)
+    if args.mode in ("gsq", "all"):
+        required_packages.append("compressed-tensors")
+
     missing_packages = []
-    for package in REQUIRED_PACKAGES:
+    for package in required_packages:
         try:
             version = importlib.metadata.version(package)
             print(f"{package}: {version}")
