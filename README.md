@@ -84,7 +84,7 @@ The RCO database is written to:
 
 The large HF checkpoint and BF16 GGUF are staged on `/daten` to keep the NVMe volume from filling. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained. The final GGUF is written to `/models/gemma4-gsq-rco`.
 
-The RCO search defaults to a 4.5-bit average budget over expert weights. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator.
+The RCO search defaults to a 4.5-bit average budget over expert weights. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator. Set `GGUF_TENSOR_TYPE_FILE` to use a different llama.cpp tensor override file.
 
 llama.cpp must already be built with `llama-imatrix` and `llama-quantize` available under `/models/llama.cpp/build/bin`.
 
