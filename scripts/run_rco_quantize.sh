@@ -4,9 +4,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 SAVE_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
-mkdir -p "$SAVE_DIR"
+LAYER_DIR="${RCO_LAYER_DIR:-$SAVE_DIR/$(basename "$MODEL")/4bit}"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+
+if [[ "${FORCE:-0}" == "1" ]]; then
+  rm -rf "$LAYER_DIR"
+elif [[ -d "$LAYER_DIR" ]] && find "$LAYER_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+  echo "RCO quantization database already exists: $LAYER_DIR" >&2
+  echo "Set FORCE=1 to rebuild it." >&2
+  exit 2
+fi
+mkdir -p "$LAYER_DIR"
 
 if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
   echo "Missing RCO adapter. Run: bash bootstrap.sh" >&2
