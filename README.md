@@ -87,7 +87,7 @@ bash scripts/run_rco_build.sh
 bash scripts/run_gguf_export.sh
 ```
 
-Set `FORCE=1` to replace the GGUF stage's existing output files. Set `LLAMA_CPP_ROOT` only if llama.cpp is not at `/models/llama.cpp`.
+Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO database, HF output checkpoint, and generated GGUF files. Use it only when a complete rebuild is intended. Set `LLAMA_CPP_ROOT` only if llama.cpp is not at `/models/llama.cpp`.
 
 ## Important implementation boundary
 
