@@ -6,8 +6,10 @@ MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 SAVE_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 mkdir -p "$SAVE_DIR"
 
+python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+
 if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
-  echo "Missing RCO adapter. Run ./bootstrap.sh first." >&2
+  echo "Missing RCO adapter. Run: bash bootstrap.sh" >&2
   exit 2
 fi
 
