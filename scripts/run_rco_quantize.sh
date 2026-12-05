@@ -30,7 +30,7 @@ exec torchrun --standalone --nnodes=1 --nproc_per_node=1 \
   "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
   --model_name_or_path "$MODEL" \
   --tokenizer_name "$MODEL" \
-  --quantizable_modules '.*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj) \
+  --quantizable_modules '.*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj)$' \
   --pre_block_modules model.language_model.embed_tokens \
   --block_modules model.language_model.layers \
   --post_block_modules model.language_model.norm lm_head \
