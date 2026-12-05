@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
-SAVE_DIR="${RCO_SAVE_DIR:-$ROOT/runtime/rco}"
+SAVE_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 mkdir -p "$SAVE_DIR"
 
 if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
@@ -20,7 +20,7 @@ exec torchrun --standalone --nnodes=1 --nproc_per_node=1 \
   --block_modules model.language_model.layers \
   --post_block_modules model.language_model.norm lm_head \
   --calibration_data c4 \
-  --calibration_tokens "${RCO_CALIBRATION_TOKENS:-262144}" \
+  --calibration_tokens "${RCO_CALIBRATION_TOKENS:-32768}" \
   --calibration_sequence_length "${RCO_SEQUENCE_LENGTH:-512}" \
   --bitwidth_options 3 4 5 8 \
   --calibration_bitwidth 4 \
