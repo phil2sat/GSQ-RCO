@@ -31,7 +31,7 @@ for path in "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" "
   fi
 done
 
-mkdir -p "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR" "$(dirname "$FINAL_GGUF")"
 BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
 PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
 IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
