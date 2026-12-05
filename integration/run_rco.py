@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Run official RCO quantization or search with the Gemma 4 A4B adapter."""
+
+from __future__ import annotations
+
+import argparse
+import runpy
+import sys
+from pathlib import Path
+
+
+def _patch_grouping(grouping_module) -> None:
+    import re
+    from grouping import LayerGroup
+
+    original_build = grouping_module.build_layer_groups
+    original_moe = grouping_module.build_moe_per_expert_groups
+
+    def build_layer_groups(layer_names, group_patterns):
+        if not any(".language_model.layers." in name for name in layer_names):
+            return original_build(layer_names, group_patterns)
+        if not group_patterns:
+            return [LayerGroup(i, [name], name) for i, name in enumerate(layer_names)]
+
+        block_pattern = re.compile(r"model\\.language_model\\.layers\\.(\\d+)\\.")
+        grouped = {}
+        ungrouped = []
+        for name in layer_names:
+            match = block_pattern.search(name)
+            if not match:
+                ungrouped.append(name)
+                continue
+            block_id = int(match.group(1))
+            suffix = name[match.end():]
+            for group_id, patterns in enumerate(group_patterns):
+                if any(pattern in suffix for pattern in patterns):
+                    grouped.setdefault((block_id, group_id), []).append(name)
+                    break
+            else:
+                ungrouped.append(name)
+
+        output = []
+        next_id = 0
+        for (block_id, group_id), names in sorted(grouped.items()):
+            output.append(LayerGroup(
+                group_id=next_id,
+                layer_names=sorted(names),
+                pattern=f"block_{block_id}:{','.join(group_patterns[group_id])}",
+            ))
+            next_id += 1
+        for name in ungrouped:
+            output.append(LayerGroup(next_id, [name], name))
+            next_id += 1
+        return output
+
+    def build_moe_per_expert_groups(layer_names, extra_group_patterns=None):
+        if not any(".language_model.layers." in name for name in layer_names):
+            return original_moe(layer_names, extra_group_patterns)
+        expert_pattern = re.compile(
+            r"model\\.language_model\\.layers\\.(\\d+)\\.experts\\.(\\d+)\\."
+        )
+        expert_groups = {}
+        non_experts = []
+        for name in layer_names:
+            match = expert_pattern.search(name)
+            if match:
+                key = (int(match.group(1)), int(match.group(2)))
+                expert_groups.setdefault(key, []).append(name)
+            else:
+                non_experts.append(name)
+
+        groups = []
+        group_id = 0
+        for (layer_id, expert_id), names in sorted(expert_groups.items()):
+            groups.append(LayerGroup(
+                group_id=group_id,
+                layer_names=sorted(names),
+                pattern=f"layer_{layer_id}_expert_{expert_id}",
+            ))
+            group_id += 1
+        rest = build_layer_groups(non_experts, extra_group_patterns or [])
+        for group in rest:
+            groups.append(LayerGroup(
+                group_id=group_id,
+                layer_names=group.layer_names,
+                pattern=group.pattern,
+            ))
+            group_id += 1
+        return groups
+
+    grouping_module.build_layer_groups = build_layer_groups
+    grouping_module.build_moe_per_expert_groups = build_moe_per_expert_groups
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--rco-root", type=Path, required=True)
+    parser.add_argument("command", choices=("quantize", "search"))
+    known, remainder = parser.parse_known_args()
+
+    root = known.rco_root.resolve()
+    src = root / "src"
+    if not (root / "run_quantize.py").is_file() or not (src / "quant").is_dir():
+        raise SystemExit(f"{root} is not a supported IST-DASLab/RCO checkout.")
+
+    sys.path.insert(0, str(src))
+    sys.path.insert(0, str(root))
+    sys.argv = [str(root / ("run_quantize.py" if known.command == "quantize" else "rco_search_quant.py"))] + remainder
+
+    import quant.model_utils as model_utils
+    from quant.gemma4_support import (
+        Gemma4Quantizer,
+        patch_model_utils,
+        unfuse_gemma4_block,
+    )
+
+    patch_model_utils(model_utils)
+
+    if known.command == "quantize":
+        import quant.quantizer as quantizer_module
+        quantizer_module.Quantizer = Gemma4Quantizer
+
+        target = root / "run_quantize.py"
+        source = target.read_text(encoding="utf-8")
+        old = (
+            "args.calibration_sequence_length = args.calibration_sequence_length or "
+            "model.config.max_position_embeddings"
+        )
+        new = (
+            "_text_config = getattr(model.config, 'text_config', model.config)\n"
+            "    args.calibration_sequence_length = args.calibration_sequence_length or "
+            "_text_config.max_position_embeddings"
+        )
+        if old in source:
+            target.write_text(source.replace(old, new, 1), encoding="utf-8")
+        runpy.run_path(str(target), run_name="__main__")
+        return 0
+
+    import grouping as grouping_module
+    import unfuse as unfuse_module
+
+    _patch_grouping(grouping_module)
+
+    def unfuse_gemma4_model(model):
+        if getattr(model.config, "model_type", None) != "gemma4":
+            return unfuse_module._original_unfuse_moe_experts(model)
+        replaced = []
+        for layer_id, block in enumerate(model.model.language_model.layers):
+            if unfuse_gemma4_block(block):
+                replaced.append(f"model.language_model.layers.{layer_id}.experts")
+        return replaced
+
+    if not hasattr(unfuse_module, "_original_unfuse_moe_experts"):
+        unfuse_module._original_unfuse_moe_experts = unfuse_module.unfuse_moe_experts
+    unfuse_module.unfuse_moe_experts = unfuse_gemma4_model
+
+    runpy.run_path(str(root / "rco_search_quant.py"), run_name="__main__")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
