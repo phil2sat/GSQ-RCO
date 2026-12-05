@@ -31,11 +31,12 @@ for path in "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" "
   fi
 done
 
-mkdir -p "$OUTPUT_DIR" "$(dirname "$FINAL_GGUF")"
+mkdir -p "$OUTPUT_DIR"
 BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
 PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
 IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
 FINAL_GGUF="${GGUF_OUTPUT:-/models/gemma4-gsq-rco/gemma4-a4b-${TARGET_SIZE}.gguf}"
+mkdir -p "$(dirname "$FINAL_GGUF")"
 
 if [[ "${FORCE:-0}" != "1" ]]; then
   for path in "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"; do
