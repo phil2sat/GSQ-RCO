@@ -35,13 +35,18 @@ IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
 FINAL_GGUF="${GGUF_OUTPUT:-$OUTPUT_DIR/gemma4-a4b-${TARGET_SIZE}.gguf}"
 
 if [[ "${FORCE:-0}" != "1" ]]; then
-  for path in "$BF16_GGUF" "$PROMPTS" "$IMATRIX" "$FINAL_GGUF"; do
+  for path in "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"; do
     if [[ -e "$path" ]]; then
       echo "Output already exists: $path" >&2
       echo "Set FORCE=1 to replace generated files." >&2
       exit 2
     fi
   done
+  if [[ -z "${IMATRIX_FILE:-}" && -e "$IMATRIX" ]]; then
+    echo "Output already exists: $IMATRIX" >&2
+    echo "Set FORCE=1 to replace generated files." >&2
+    exit 2
+  fi
 fi
 
 if [[ -n "${IMATRIX_FILE:-}" && ! -f "$IMATRIX_FILE" ]]; then
