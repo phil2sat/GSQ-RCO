@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
-LAYER_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
+RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
+LAYER_DIR="${RCO_LAYER_DIR:-$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit}"
 OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"
 mkdir -p "$OUTPUT_DIR"
 
