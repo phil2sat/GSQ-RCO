@@ -8,6 +8,7 @@ matrices for all 128 experts resident at the same time.
 from __future__ import annotations
 
 import gc
+import os
 import re
 from typing import Dict, Iterable, List, Optional
 
@@ -457,19 +458,21 @@ class Gemma4Quantizer(UpstreamQuantizer):
             block = block.to(device)
             prefix = f"{self.block_modules}.{block_id}."
 
-            # Quantize all dense MLP and attention linears first. Expert linears
-            # are excluded and processed one expert at a time below.
-            non_expert_regex = rf"^(?!.*\.experts\.)(?:{self.quantizable_modules})"
-            self._collect_handles(
-                block,
-                block_id,
-                prefix,
-                non_expert_regex,
-                bitwidth_options,
-                input_args,
-                metadata,
-                shared_states,
-            )
+            # Keep attention and dense MLP weights at their original precision
+            # when the final GGUF profile pins them to Q8_0.
+            experts_only = os.environ.get("RCO_EXPERTS_ONLY", "0") == "1"
+            if not experts_only:
+                non_expert_regex = rf"^(?!.*\\.experts\\.)(?:{self.quantizable_modules})"
+                self._collect_handles(
+                    block,
+                    block_id,
+                    prefix,
+                    non_expert_regex,
+                    bitwidth_options,
+                    input_args,
+                    metadata,
+                    shared_states,
+                )
 
             if isinstance(getattr(block, "experts", None), Gemma4UnfusedExperts):
                 for expert_id in range(block.experts.num_experts):
