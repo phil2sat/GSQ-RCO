@@ -383,10 +383,6 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 f"block inputs for {len(token_batches)} token batches."
             )
 
-        if self.cpu_offload_modules:
-            for module in pre_blocks:
-                module.cpu()
-
         metadata = []
         for sample_idx, token_ids in enumerate(token_batches):
             hidden = input_args[sample_idx][0].to(device)
@@ -404,6 +400,10 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 },
                 "per_layer_inputs": ple.detach().cpu() if ple is not None else None,
             })
+
+        if self.cpu_offload_modules:
+            for module in pre_blocks:
+                module.cpu()
 
         shared_states = [{} for _ in input_args]
         for block_id, block in enumerate(blocks):
