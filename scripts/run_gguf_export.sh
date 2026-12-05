@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_DIR="${RCO_BUILD_DIR:-/models/gemma4-gsq-rco/rco-hf}"
-OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/models/gemma4-gsq-rco/gguf}"
+OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/daten/gemma4-gsq-rco/gguf-work}"
 LLAMA_CPP_ROOT="${LLAMA_CPP_ROOT:-/models/llama.cpp}"
 TENSOR_TYPES="${GGUF_TENSOR_TYPE_FILE:-$ROOT/configs/gemma4_26b_a4b.tensor-types.example}"
 SEQUENCE_LENGTH="${RCO_SEQUENCE_LENGTH:-512}"
@@ -32,7 +32,7 @@ mkdir -p "$OUTPUT_DIR"
 BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
 PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
 IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
-FINAL_GGUF="${GGUF_OUTPUT:-$OUTPUT_DIR/gemma4-a4b-${TARGET_SIZE}.gguf}"
+FINAL_GGUF="${GGUF_OUTPUT:-/models/gemma4-gsq-rco/gemma4-a4b-${TARGET_SIZE}.gguf}"
 
 if [[ "${FORCE:-0}" != "1" ]]; then
   for path in "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"; do
