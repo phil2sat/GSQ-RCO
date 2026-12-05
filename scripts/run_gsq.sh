@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GSQ="$ROOT/vendor/GSQ"
-export GSQ_RUNTIME="${GSQ_RUNTIME:-$ROOT/runtime}"
+export GSQ_RUNTIME="${GSQ_RUNTIME:-/models/gemma4-gsq-rco}"
 mkdir -p "$GSQ_RUNTIME"
 
 if [[ ! -f "$GSQ/src/models/gemma4_a4b.py" ]]; then
