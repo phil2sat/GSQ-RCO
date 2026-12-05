@@ -35,6 +35,16 @@ bash scripts/preflight.sh
 
 The preflight checks the local model configuration, the fused expert/router tensors in the safetensors index, the required Python packages, ROCm visibility, and a BF16 linear operation.
 
+## Run both upstream pipelines
+
+To execute GSQ first and then the independent RCO-to-GGUF pipeline:
+
+```bash
+bash scripts/run_all.sh
+```
+
+This runs both algorithms as separate outputs. RCO does not consume or relabel the GSQ checkpoint as an RCO database.
+
 ## GSQ run
 
 ```bash
