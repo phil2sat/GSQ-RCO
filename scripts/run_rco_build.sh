@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
-DATA_DIR="${RCO_LAYER_DIR:-$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit}"
+DATA_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"
 OUTPUT_DIR="${RCO_BUILD_DIR:-/daten/gemma4-gsq-rco/rco-hf}"
 SEARCH_JSON="${RCO_ASSIGNMENT_JSON:-}"
 
