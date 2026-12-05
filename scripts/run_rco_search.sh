@@ -5,7 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 LAYER_DIR="${RCO_LAYER_DIR:-$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit}"
-OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"\nexport HF_HOME="${HF_HOME:-/daten/huggingface}"\nexport HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"\nexport TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
+OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"
+export HF_HOME="${HF_HOME:-/daten/huggingface}"
+export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
+export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 mkdir -p "$OUTPUT_DIR"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
