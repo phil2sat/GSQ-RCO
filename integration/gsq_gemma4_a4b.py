@@ -1,6 +1,6 @@
 """GSQ adapter for Gemma 4 A4B models with fused, layer-local MoE experts.
 
-This module is copied into the upstream GSQ checkout by patch_upstreams.py.
+This module is copied into the upstream GSQ checkout by integration/install_gsq.py.
 It keeps the official GSQ GPTQ initialization and Gumbel trainer; it only
 adapts model traversal, routing, calibration, and fused-checkpoint I/O.
 """
