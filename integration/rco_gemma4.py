@@ -298,8 +298,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
             return
 
         handles, hooks = self._prepare_hooks_and_handles(bitwidth_options, layers)
+        calibration_shared_states = [dict(state) for state in shared_states]
         try:
-            self._run_block_pass(block, block_id, input_args, metadata, shared_states)
+            self._run_block_pass(
+                block, block_id, input_args, metadata, calibration_shared_states
+            )
         finally:
             for hook in hooks.values():
                 hook.remove()
@@ -458,9 +461,16 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     handles, hooks = self._prepare_hooks_and_handles(
                         bitwidth_options, expert_layers
                     )
+                    expert_calibration_shared_states = [
+                        dict(state) for state in shared_states
+                    ]
                     try:
                         self._run_block_pass(
-                            block, block_id, input_args, metadata, shared_states
+                            block,
+                            block_id,
+                            input_args,
+                            metadata,
+                            expert_calibration_shared_states,
                         )
                     finally:
                         for hook in hooks.values():
