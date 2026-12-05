@@ -2,12 +2,15 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 GSQ="$ROOT/vendor/GSQ"
 export GSQ_RUNTIME="${GSQ_RUNTIME:-/models/gemma4-gsq-rco}"
 mkdir -p "$GSQ_RUNTIME"
 
+python "$ROOT/integration/preflight.py" --model "$MODEL" --mode gsq
+
 if [[ ! -f "$GSQ/src/models/gemma4_a4b.py" ]]; then
-  echo "Missing GSQ adapter. Run ./bootstrap.sh first." >&2
+  echo "Missing GSQ adapter. Run: bash bootstrap.sh" >&2
   exit 2
 fi
 
