@@ -44,8 +44,16 @@ if [[ "${FORCE:-0}" != "1" ]]; then
   done
 fi
 
+if [[ -n "${IMATRIX_FILE:-}" && ! -f "$IMATRIX_FILE" ]]; then
+  echo "Supplied importance matrix not found: $IMATRIX_FILE" >&2
+  exit 2
+fi
+
 if [[ "${FORCE:-0}" == "1" ]]; then
-  rm -f "$BF16_GGUF" "$PROMPTS" "$IMATRIX" "$FINAL_GGUF"
+  rm -f "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"
+  if [[ -z "${IMATRIX_FILE:-}" ]]; then
+    rm -f "$IMATRIX"
+  fi
 fi
 
 echo "[1/4] Convert the RCO fake-quant BF16 checkpoint to GGUF."
