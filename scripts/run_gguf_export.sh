@@ -5,14 +5,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_DIR="${RCO_BUILD_DIR:-/models/gemma4-gsq-rco/rco-hf}"
 OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/models/gemma4-gsq-rco/gguf}"
-LLAMA_CPP_ROOT="${LLAMA_CPP_ROOT:-}"
+LLAMA_CPP_ROOT="${LLAMA_CPP_ROOT:-/models/llama.cpp}"
 TENSOR_TYPES="${GGUF_TENSOR_TYPE_FILE:-$ROOT/configs/gemma4_26b_a4b.tensor-types.example}"
 SEQUENCE_LENGTH="${RCO_SEQUENCE_LENGTH:-512}"
 IMATRIX_TOKENS="${IMATRIX_TOKENS:-32768}"
 TARGET_SIZE="${GGUF_TARGET_SIZE:-13750MiB}"
 
 if [[ -z "$LLAMA_CPP_ROOT" ]]; then
-  echo "Set LLAMA_CPP_ROOT to your llama.cpp checkout." >&2
+  echo "llama.cpp checkout not found. Expected /models/llama.cpp or set LLAMA_CPP_ROOT." >&2
   exit 2
 fi
 LLAMA_CPP_ROOT="$(cd "$LLAMA_CPP_ROOT" && pwd)"
