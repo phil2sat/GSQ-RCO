@@ -265,6 +265,21 @@ class Gemma4Quantizer(UpstreamQuantizer):
             "cache": None,
         }
 
+    @staticmethod
+    def _copy_shared_state_to_cpu(shared_states: dict) -> dict:
+        copied = {}
+        for key, value in shared_states.items():
+            if isinstance(value, tuple):
+                copied[key] = tuple(
+                    item.detach().cpu().clone() if isinstance(item, torch.Tensor) else item
+                    for item in value
+                )
+            elif isinstance(value, torch.Tensor):
+                copied[key] = value.detach().cpu().clone()
+            else:
+                copied[key] = value
+        return copied
+
     def _run_block_pass(
         self,
         block: nn.Module,
@@ -278,8 +293,12 @@ class Gemma4Quantizer(UpstreamQuantizer):
             layer_kwargs = self._block_kwargs(
                 block_id, metadata[sample_idx], shared_states[sample_idx]
             )
-            output = block(*to(args, device=device), **to(layer_kwargs, device=device))
+            device_kwargs = to(layer_kwargs, device=device)
+            output = block(*to(args, device=device), **device_kwargs)
             maybe_first_element(output)
+            shared_states[sample_idx] = self._copy_shared_state_to_cpu(
+                device_kwargs["shared_kv_states"]
+            )
 
     def _collect_handles(
         self,
@@ -502,7 +521,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 layer_kwargs = self._block_kwargs(
                     block_id, metadata[sample_idx], shared_states[sample_idx]
                 )
-                output = block(*to(args, device=device), **to(layer_kwargs, device=device))
+                device_kwargs = to(layer_kwargs, device=device)
+                output = block(*to(args, device=device), **device_kwargs)
+                shared_states[sample_idx] = self._copy_shared_state_to_cpu(
+                    device_kwargs["shared_kv_states"]
+                )
                 output = maybe_first_element(output)
                 if self.cpu_offload_activations:
                     output = output.cpu()
