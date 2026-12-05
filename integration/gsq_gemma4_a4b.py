@@ -388,118 +388,232 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
 
     @torch.no_grad()
     def _collect_expert_calibration(self, gpt_all):
+        if self._expert_calibration_cache is not None:
+            return self._expert_calibration_cache
+
         layer = self.get_layer_module(self.current_layer_idx)
         hidden_batches = []
         route_batches = []
         total = gpt_all["input"].shape[0]
-        for index in range(total):
-            raw = gpt_all["input"][index : index + 1].to(self.device)
-            residual = self.get_mlp_input(raw)
-            flat = residual.reshape(-1, residual.shape[-1])
-            expert_input = layer.pre_feedforward_layernorm_2(flat)
-            _, _, route_indices = layer.router(flat)
-            hidden_batches.append(expert_input.detach().cpu())
-            route_batches.append(route_indices.detach().cpu())
-            if self.rank == 0 and (index + 1) % max(1, total // self.calib_report_divisor) == 0:
-                report_gptq_calib(index + 1, total, 0.0)
-        return hidden_batches, route_batches
+        shared_batches = gpt_all.get("_shared_kv_states", [])
 
-    def _initialize_expert_gptq(self, trainer, gpt_all, config, logging):
+        try:
+            for index in range(total):
+                batch_index = index // self.batch_size
+                local_index = index % self.batch_size
+                shared = (
+                    shared_batches[batch_index]
+                    if batch_index < len(shared_batches) else {}
+                )
+                self._active_shared_kv_states = self._slice_shared_kv_states(
+                    shared, local_index
+                )
+                raw = gpt_all["input"][index : index + 1].to(self.device)
+                residual = self.get_mlp_input(raw)
+                flat = residual.reshape(-1, residual.shape[-1])
+                expert_input = layer.pre_feedforward_layernorm_2(flat)
+                _, _, route_indices = layer.router(flat)
+                hidden_batches.append(expert_input.detach().cpu())
+                route_batches.append(route_indices.detach().cpu())
+                if self.rank == 0 and (index + 1) % max(
+                    1, total // self.calib_report_divisor
+                ) == 0:
+                    report_gptq_calib(index + 1, total, 0.0)
+        finally:
+            self._active_shared_kv_states = None
+
+        self._expert_calibration_cache = (hidden_batches, route_batches)
+        return self._expert_calibration_cache
+
+    def _initialize_one_expert_gptq(
+        self, trainer, config, logging, expert_id, calibration_cache
+    ):
         layer = self.get_layer_module(self.current_layer_idx)
         layer_key = self.get_current_layer()
-        hidden_batches, route_batches = self._collect_expert_calibration(gpt_all)
+        names = {
+            projection: f"{layer_key}.experts.{expert_id}.{projection}"
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
+        linears = {
+            projection: self._virtual_expert_linear(
+                self.current_layer_idx, expert_id, projection
+            )
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
+        handles = {
+            projection: GPTQ(
+                linears[projection],
+                names[projection],
+                config,
+                self.device,
+                self.dtype,
+            )
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
+
+        for handle in handles.values():
+            if config.gptq.wbits < 16:
+                handle.quantizer = Quantizer()
+                handle.quantizer.configure(
+                    config.gptq.wbits,
+                    perchannel=True,
+                    sym=config.gptq.sym,
+                    mse=True,
+                    trits=config.gptq.trits,
+                )
+
+        hidden_batches, route_batches = calibration_cache
+        routed_tokens = 0
+        for hidden_cpu, routes_cpu in zip(hidden_batches, route_batches):
+            selected = (routes_cpu == expert_id).any(dim=-1).nonzero(as_tuple=True)[0]
+            if selected.numel() == 0:
+                continue
+            expert_input = hidden_cpu.index_select(0, selected).to(self.device)
+            gate_output = F.linear(
+                expert_input, linears["gate_proj"].weight
+            )
+            up_output = F.linear(
+                expert_input, linears["up_proj"].weight
+            )
+            activated = layer.experts.act_fn(gate_output) * up_output
+            down_output = F.linear(
+                activated, linears["down_proj"].weight
+            )
+            handles["gate_proj"].add_batch(expert_input, gate_output)
+            handles["up_proj"].add_batch(expert_input, up_output)
+            handles["down_proj"].add_batch(activated, down_output)
+            routed_tokens += int(selected.numel())
+
+        if routed_tokens == 0:
+            raise RuntimeError(
+                f"Expert {expert_id} received no calibration tokens. "
+                "Increase data.num_samples or change the official GSQ calibration dataset."
+            )
+
         gptq_losses = []
-        for expert_id in range(self.num_experts):
-            names = {
-                projection: f"{layer_key}.experts.{expert_id}.{projection}"
-                for projection in ("gate_proj", "up_proj", "down_proj")
-            }
-            linears = {
-                projection: self._virtual_expert_linear(self.current_layer_idx, expert_id, projection)
-                for projection in ("gate_proj", "up_proj", "down_proj")
-            }
-            handles = {
-                projection: GPTQ(linear, names[projection], config, self.device, self.dtype)
-                for projection, linear in linears.items()
-            }
-            for projection, handle in handles.items():
-                if config.gptq.wbits < 16:
-                    handle.quantizer = Quantizer()
-                    handle.quantizer.configure(
-                        config.gptq.wbits,
-                        perchannel=True,
-                        sym=config.gptq.sym,
-                        mse=True,
-                        trits=config.gptq.trits,
-                    )
+        projections = ("gate_proj", "up_proj", "down_proj")
+        for projection in projections:
+            handle = handles[projection]
+            if self.world_size > 1:
+                handle.sync_H(self.world_size)
+            quantized, scales = handle.fasterquant(
+                logging.logger if logging is not None else None,
+                percdamp=config.gptq.percdamp,
+                blocksize=config.gptq.blocksize,
+                groupsize=config.gptq.groupsize,
+                static_groups=config.gptq.static_groups,
+                prunen=config.gptq.prunen,
+                prunem=config.gptq.prunem,
+            )
+            if hasattr(handle, "last_gptq_loss"):
+                gptq_losses.append(handle.last_gptq_loss)
+            trainer.setup_layer_training(names[projection], quantized, scales)
+            handle.free()
 
-            routed_tokens = 0
-            for hidden_cpu, routes_cpu in zip(hidden_batches, route_batches):
-                selected = (routes_cpu == expert_id).any(dim=-1).nonzero(as_tuple=True)[0]
-                if selected.numel() == 0:
-                    continue
-                x = hidden_cpu.index_select(0, selected).to(self.device)
-                gate = F.linear(x, linears["gate_proj"].weight)
-                up = F.linear(x, linears["up_proj"].weight)
-                activated = layer.experts.act_fn(gate) * up
-                down = F.linear(activated, linears["down_proj"].weight)
-                handles["gate_proj"].add_batch(x, gate)
-                handles["up_proj"].add_batch(x, up)
-                handles["down_proj"].add_batch(activated, down)
-                routed_tokens += int(selected.numel())
-
-            if routed_tokens == 0:
-                raise RuntimeError(
-                    f"Expert {expert_id} received no calibration tokens. "
-                    "Increase data.num_samples or change the official GSQ calibration dataset."
-                )
-
-            for projection in ("gate_proj", "up_proj", "down_proj"):
-                name = names[projection]
-                handle = handles[projection]
-                if self.world_size > 1:
-                    handle.sync_H(self.world_size)
-                quantized, scales = handle.fasterquant(
-                    logging.logger if logging is not None else None,
-                    percdamp=config.gptq.percdamp,
-                    blocksize=config.gptq.blocksize,
-                    groupsize=config.gptq.groupsize,
-                    static_groups=config.gptq.static_groups,
-                    prunen=config.gptq.prunen,
-                    prunem=config.gptq.prunem,
-                )
-                if hasattr(handle, "last_gptq_loss"):
-                    gptq_losses.append(handle.last_gptq_loss)
-                trainer.setup_layer_training(name, quantized, scales)
-                handle.free()
-                del handles[projection]
-            del handles, linears
-            if self.rank == 0 and (expert_id + 1) % 8 == 0:
-                print(f"  GSQ expert GPTQ initialization: {expert_id + 1}/{self.num_experts}", flush=True)
-            gc.collect()
-            torch.cuda.empty_cache()
-
-        del hidden_batches, route_batches
-        if gptq_losses:
-            trainer.gptq_avg_loss = sum(gptq_losses) / len(gptq_losses)
+        del handles, linears
+        gc.collect()
+        torch.cuda.empty_cache()
+        return sum(gptq_losses) / len(gptq_losses) if gptq_losses else None
 
     def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):
         if is_attn:
-            return super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=True)
+            return super().get_layer_initialization(
+                trainer, gpt_all, config, logging, is_attn=True
+            )
+
         layer = self.get_layer_module(self.current_layer_idx)
         if not bool(getattr(layer, "enable_moe_block", False)):
-            return super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=False)
+            self._gpt_shared_state_queue = gpt_all.get("_shared_kv_states", [])
+            self._gpt_shared_state_cursor = 0
+            try:
+                return super().get_layer_initialization(
+                    trainer, gpt_all, config, logging, is_attn=False
+                )
+            finally:
+                self._gpt_shared_state_queue = None
+                self._gpt_shared_state_cursor = 0
+
         if not config.quantization.gsq_enabled:
             raise NotImplementedError(
                 "Gemma 4 A4B currently requires GSQ Gumbel refinement. "
-                "The GPTQ-only save path in upstream GSQ does not preserve this model's separate dense+MoE branches."
+                "The GPTQ-only upstream save path does not preserve the separate dense+MoE branches."
             )
         if config.gptq.groupsize != config.quantization.groupsize:
             raise ValueError(
                 "For Gemma 4 A4B, set gptq.groupsize and quantization.groupsize to the same value."
             )
-        super().get_layer_initialization(trainer, gpt_all, config, logging, is_attn=False)
-        self._initialize_expert_gptq(trainer, gpt_all, config, logging)
+
+        self._gpt_shared_state_queue = gpt_all.get("_shared_kv_states", [])
+        self._gpt_shared_state_cursor = 0
+        try:
+            super().get_layer_initialization(
+                trainer, gpt_all, config, logging, is_attn=False
+            )
+        finally:
+            self._gpt_shared_state_queue = None
+            self._gpt_shared_state_cursor = 0
+
+        calibration_cache = self._collect_expert_calibration(gpt_all)
+        original_train_layer = trainer.train_layer
+        trainer_class = trainer.__class__
+
+        def train_layer_streamed(
+            layer_name,
+            train_all,
+            val_all,
+            logging_arg,
+            layer_idx=None,
+            num_layers=None,
+        ):
+            dense_gptq_loss = getattr(trainer, "gptq_avg_loss", None)
+            if trainer.quantizers:
+                original_train_layer(
+                    layer_name,
+                    train_all,
+                    val_all,
+                    logging_arg,
+                    layer_idx=layer_idx,
+                    num_layers=num_layers,
+                )
+
+            expert_gptq_losses = []
+            for expert_id in range(self.num_experts):
+                expert_trainer = trainer_class(self, config, self.dtype)
+                expert_loss = self._initialize_one_expert_gptq(
+                    expert_trainer,
+                    config,
+                    logging_arg,
+                    expert_id,
+                    calibration_cache,
+                )
+                if expert_loss is not None:
+                    expert_gptq_losses.append(expert_loss)
+                expert_trainer.train_layer(
+                    layer_name,
+                    train_all,
+                    val_all,
+                    logging_arg,
+                    layer_idx=layer_idx,
+                    num_layers=num_layers,
+                )
+                del expert_trainer
+                if self.rank == 0 and (expert_id + 1) % 8 == 0:
+                    print(
+                        f"  GSQ streamed expert training: {expert_id + 1}/{self.num_experts}",
+                        flush=True,
+                    )
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            losses = []
+            if dense_gptq_loss is not None:
+                losses.append(dense_gptq_loss)
+            losses.extend(expert_gptq_losses)
+            if losses:
+                trainer.gptq_avg_loss = sum(losses) / len(losses)
+            self._expert_calibration_cache = None
+
+        trainer.train_layer = train_layer_streamed
 
     def _restore_tensor(self, name, tensor):
         if name.endswith(".weight_packed"):
