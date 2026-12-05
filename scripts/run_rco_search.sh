@@ -7,8 +7,10 @@ LAYER_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"
 mkdir -p "$OUTPUT_DIR"
 
+python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+
 if [[ ! -f "$ROOT/vendor/RCO/rco_search_quant.py" ]]; then
-  echo "Missing upstream RCO checkout. Run ./bootstrap.sh first." >&2
+  echo "Missing upstream RCO checkout. Run: bash bootstrap.sh" >&2
   exit 2
 fi
 
