@@ -13,7 +13,9 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 |---|---|
 | Model | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy` |
 | llama.cpp | `/models/llama.cpp` |
-| Work/output root | `/models/gemma4-gsq-rco` |
+| RCO database and final GGUF | `/models/gemma4-gsq-rco` |
+| Large HF/GGUF intermediates | `/daten/gemma4-gsq-rco` |
+| Hugging Face dataset cache | `/daten/huggingface` |
 | GGUF target size | `13750MiB` |
 | Runtime dtype | BF16 |
 | RCO group size | 64 |
@@ -70,7 +72,7 @@ The RCO database is written to:
 /models/gemma4-gsq-rco/rco/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit
 ```
 
-The RCO search defaults to a 4.5-bit average budget. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator.
+The large HF checkpoint and BF16 GGUF are staged on `/daten` to keep the NVMe volume from filling. After a successful export, those two large intermediates are removed by default; set `CLEAN_INTERMEDIATES=0` to keep them. The final GGUF is written to `/models/gemma4-gsq-rco`.\n\nThe RCO search defaults to a 4.5-bit average budget. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator.
 
 llama.cpp must already be built with `llama-imatrix` and `llama-quantize` available under `/models/llama.cpp/build/bin`.
 
