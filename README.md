@@ -35,11 +35,14 @@ All paths can be overridden with the environment variables used by the scripts.
 | RCO HF fake-quant checkpoint | `/daten/gemma4-gsq-rco/rco-hf` |
 | RCO search disk-offload files | `/daten/gemma4-gsq-rco/rco-search-offload` |
 | GGUF conversion work, BF16 intermediate, prompts, and imatrix | `/daten/gemma4-gsq-rco/gguf-work` |
+| Precomputed model-matched llama.cpp importance matrix | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` |
 | Final size-targeted GGUF | `/server/models/gemma4-gsq-rco/gemma4-a4b-13750MiB.gguf` |
 | llama.cpp checkout | `/models/llama.cpp` |
 | Hugging Face dataset/model cache | `/daten/huggingface` |
 
 The RCO shell runners now default their persistent candidate database, search workspace, and final GGUF to `/server/models`. The large fake-quant HF checkpoint, GGUF conversion intermediate, importance matrix, Hugging Face caches, and RCO search disk-offload directory remain on `/daten` to avoid unnecessary network-backed scratch I/O. The original model and llama.cpp checkout remain at their existing `/models` paths.
+
+A precomputed importance matrix is already available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf`. It comes from the [mradermacher i1-GGUF repository](https://huggingface.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF), whose model card lists a dedicated 0.2 GB `imatrix` GGUF artifact for creating custom quants and identifies the matching SOMPOA-heresy fine-tune in its model lineage. The operator has confirmed that this is the intended model-specific matrix. `scripts/run_gguf_export.sh` automatically selects this file when it exists and `IMATRIX_FILE` has not been explicitly set. When selected, the runner skips both C4 prompt export and `llama-imatrix` generation; set `IMATRIX_FILE` to another existing matrix to override it. If the default file is absent, the runner falls back to generating a fresh matrix from C4.
 
 The measured expert-artifact footprint is approximately 436.03 GiB (468.18 GB decimal), excluding the base model and temporary/intermediate files. At a sustained 100 MB/s, a single bulk transfer of that amount would take roughly 78 minutes. This is only a bandwidth calculation, not a NAS benchmark. Many small files, metadata operations, random reads, mount behavior, and concurrent workloads can reduce effective throughput. The 1 Gbit/s link is expected to be adequate for the long FastOBQ workload, but the actual mount and throughput must be validated before relying on it.
 
@@ -93,6 +96,7 @@ For every remote task:
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
 - The RCO runner defaults now place candidate data and the final GGUF under `/server/models/gemma4-gsq-rco`; temporary build/export files and search offload remain on `/daten`.
+- The model-matched imatrix GGUF is available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` and is auto-selected by the GGUF export runner; C4-based matrix generation remains the fallback.
 - The GSQ layer-0 smoke test passed. No full 30-layer GSQ run has been validated.
 - Full RCO search performance, the final HF/GGUF export, and the 13,750 MiB final GGUF have not yet been validated.
 
@@ -311,7 +315,7 @@ The RCO database is written to:
 /server/models/gemma4-gsq-rco/rco/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit
 ```
 
-The large HF checkpoint and BF16 GGUF are staged on `/daten` to keep the NVMe volume from filling. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained on `/daten`. The final GGUF is written to `/server/models/gemma4-gsq-rco`.
+The large HF checkpoint and BF16 GGUF are staged on `/daten` to keep the NVMe volume from filling. The precomputed imatrix at `/models` is reused by default, so no additional prompt export or matrix-generation pass is needed. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained on `/daten`. The final GGUF is written to `/server/models/gemma4-gsq-rco`.
 
 The RCO search defaults to a 4.5-bit average budget over expert weights. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator. Set `GGUF_TENSOR_TYPE_FILE` to use a different llama.cpp tensor override file.
 
