@@ -158,7 +158,7 @@ Activate it with:
 source ~/therock/activate axolotl
 ```
 
-This selects the managed TheRock SDK, its managed CPython 3.12 base, and the Axolotl overlay at `~/therock/apps/axolotl/.venv`. The overlay reuses the base PyTorch/ROCm/Triton packages through its TheRock bridge. The pinned stack currently documents TheRock/ROCm 10.2.0, PyTorch 2.15.0, patched Triton 3.9.0, and the GFX900 FlashAttention-2 patch.
+This selects the TheRock SDK, the shared CPython 3.12.3 interpreter configured by the TheRock base virtual environment, and the Axolotl overlay at `~/therock/apps/axolotl/.venv`. The overlay reuses the base PyTorch/ROCm/Triton packages through its TheRock bridge; both virtual environments resolve to the same underlying CPython executable. The pinned stack currently documents TheRock/ROCm 10.2.0, PyTorch 2.15.0, patched Triton 3.9.0, and the GFX900 FlashAttention-2 patch.
 
 **Do not use the system Python, a system-wide ROCm installation, or `/opt/rocm` anywhere in setup, preflight, calibration, search, checkpoint building, or GGUF export.** Do not install system ROCm packages to satisfy this project. The host AMDGPU kernel driver and device permissions remain host dependencies; the user-space compiler/runtime and Python stack must come from `~/therock`.
 
@@ -167,7 +167,7 @@ Every pipeline entry point sources `scripts/runtime.sh`. That script:
 - removes `/opt/rocm` entries from common executable, linker, compiler, and pkg-config search paths before activation;
 - sources `$HOME/therock/activate axolotl`;
 - requires `~/therock/apps/axolotl/.venv/bin/python` to be the selected Python;
-- disables user-site packages and rejects an interpreter whose base prefix is outside `~/therock`;
+- disables user-site packages and verifies that the overlay uses the exact CPython executable configured by the TheRock base virtual environment;
 - resolves the SDK with `~/therock/.venv/bin/rocm-sdk` and verifies that `ROCM_PATH` and `HIP_PATH` point to that SDK;
 - imports PyTorch and verifies that it is a HIP build before allowing a pipeline stage to continue.
 

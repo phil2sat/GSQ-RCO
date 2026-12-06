@@ -35,7 +35,7 @@ _therock_strip_system_rocm_paths() {
   export "$variable_name"
 }
 
-for variable_name in PATH LD_LIBRARY_PATH LIBRARY_PATH CPATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH; do
+for variable_name in PATH LD_LIBRARY_PATH LIBRARY_PATH CPATH CMAKE_PREFIX_PATH PKG_CONFIG_PATH PYTHONPATH; do
   _therock_strip_system_rocm_paths "$variable_name"
 done
 unset -f _therock_strip_system_rocm_paths
@@ -103,16 +103,22 @@ import sys
 expected_prefix = os.path.realpath(os.environ["AXOLOTL_VENV"])
 actual_prefix = os.path.realpath(sys.prefix)
 therock_root = os.path.realpath(os.environ["THEROCK_ROOT"])
-base_prefix = os.path.realpath(sys.base_prefix)
+base_python = os.path.join(therock_root, ".venv", "bin", "python")
 
 if actual_prefix != expected_prefix:
     raise SystemExit(
         f"Wrong Python environment: sys.prefix={actual_prefix}, "
         f"expected={expected_prefix}"
     )
-if not (base_prefix == therock_root or base_prefix.startswith(therock_root + os.sep)):
+if not os.path.isfile(base_python) or not os.access(base_python, os.X_OK):
+    raise SystemExit(f"TheRock base Python is missing or not executable: {base_python}")
+
+expected_base_executable = os.path.realpath(base_python)
+actual_base_executable = os.path.realpath(getattr(sys, "_base_executable", ""))
+if actual_base_executable != expected_base_executable:
     raise SystemExit(
-        f"Python base interpreter is outside TheRock: {base_prefix}"
+        f"Python base executable does not match TheRock: {actual_base_executable}; "
+        f"expected={expected_base_executable}"
     )
 
 import torch
