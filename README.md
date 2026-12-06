@@ -58,6 +58,12 @@ test -d /server/models && test -w /server/models
 
 Do not infer available capacity from the reported `988G` figure alone. Confirm it with `df -hT`, and confirm that `/server/models` is mounted from the expected remote filesystem rather than being an ordinary local directory. A controlled write/read throughput test should be completed before the first full candidate-database run.
 
+The first SSH-bridge mount-check attempt (request `gsqrco-server-mount-check-20261206-01`) exited with code `127` before any storage checks ran. The bridge job shell reported `hostname: command not found` on its first command; because the script used `set -e`, execution stopped immediately. This only proves that `hostname` was not resolvable in that job environment; it does not prove that the utility is absent from Arch Linux. No mount source, filesystem type, free capacity, inode availability, or write permission has been verified yet.
+
+
+
+The user explicitly requested documentation-only handling at this point: do not send or initiate further SSH-bridge commands unless the user specifically asks for remote execution. Treat any subsequently supplied `[SSH_BRIDGE_RESULT]` as diagnostic input and update this README when requested.
+
 ## SSH bridge and remote-host handoff
 
 The compute host is `phil2sat-lan`; the repository checkout observed on that host is `/home/phil2sat/GSQ-RCO`. Remote shell work is relayed through the operator-provided SSH bridge. The bridge transport and credentials are external to this repository: do not add private keys, passwords, tokens, or other credentials to Git.
@@ -160,6 +166,7 @@ For every remote task:
 
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
+- The first mount-check request aborted with exit code `127` because `hostname` was not found in the bridge job shell. No filesystem data was collected. Current instruction: documentation-only; do not send further SSH-bridge commands unless explicitly requested.
 - The RCO runner defaults now place candidate data and the final GGUF under `/server/models/gemma4-gsq-rco`; temporary build/export files and search offload remain on `/daten`.
 - The model-matched imatrix GGUF is available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` and is auto-selected by the GGUF export runner; C4-based matrix generation remains the fallback.
 - The GSQ layer-0 smoke test passed. No full 30-layer GSQ run has been validated.
