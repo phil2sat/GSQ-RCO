@@ -4,13 +4,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/runtime.sh"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
-RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
+RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
 LAYER_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"
-OUTPUT_DIR="${RCO_SEARCH_DIR:-/models/gemma4-gsq-rco/rco-search}"
+OUTPUT_DIR="${RCO_SEARCH_DIR:-/server/models/gemma4-gsq-rco/rco-search}"
+OFFLOAD_DIR="${RCO_SEARCH_OFFLOAD_DIR:-/daten/gemma4-gsq-rco/rco-search-offload}"
 export HF_HOME="${HF_HOME:-/daten/huggingface}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
-mkdir -p "$OUTPUT_DIR"
+mkdir -p "$OUTPUT_DIR" "$OFFLOAD_DIR"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
 
@@ -33,6 +34,6 @@ exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" search 
   --moe-per-expert \
   --device-map balanced \
   --cpu-deltas \
-  --offload-folder "$OUTPUT_DIR/offload" \
+  --offload-folder "$OFFLOAD_DIR" \
   --weightstore-cache lazy \
   --save-json
