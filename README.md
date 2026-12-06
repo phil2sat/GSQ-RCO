@@ -22,7 +22,6 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 
 All paths can be overridden with the environment variables used by the scripts.
 
-
 ## GFX900 runtime: mandatory isolated TheRock environment
 
 The Radeon Pro WX 9100 runs this project only through the dedicated environment maintained by [phil2sat/triton-gfx900](https://github.com/phil2sat/triton-gfx900), branch `work/gfx900-flash-attention`.
@@ -71,6 +70,7 @@ GSQ_STEP_TIMING=1 GSQ_STEP_TIMING_LIMIT=3 bash scripts/run_gsq.sh
 The timing records split optimizer work into zero-grad, quantizer forward, reference forward, quantized forward, loss, backward, and optimizer-step phases, and report peak allocated/reserved VRAM. The Gemma adapter also records per-expert calibration routing counts. These records are diagnostic measurements, not yet a complete layer ETA estimator.
 
 Before a full run, execute a one-layer/one-expert smoke benchmark and retain:
+
 - model revision and configuration;
 - TheRock, PyTorch, HIP, Triton, and FlashAttention versions;
 - exact calibration sample count and sequence length;
@@ -83,6 +83,75 @@ Estimate full runtime from measured work rather than multiplying one arbitrary s
 
 **Current implementation boundary:** `GSQ_STEP_TIMING=1` provides step-phase timing and memory telemetry, but the repository does not yet produce a validated automatic whole-layer or whole-run ETA. The first hardware benchmark is required to establish the actual rate on the target WX 9100.
 
+## Hardware validation status (2026-12-06)
+
+The following measurements were obtained on the target Radeon Pro WX 9100 using the isolated TheRock Axolotl environment:
+
+| Component | Observed result |
+|---|---|
+| GPU | AMD Radeon Pro WX 9100, `gfx900` |
+| PyTorch | `2.15.0+rocm10.2.0a20261022` |
+| HIP | `7.17.26422` |
+| Runtime activation | `source ~/therock/activate axolotl` |
+| Python | `~/therock/apps/axolotl/.venv/bin/python` |
+
+### RCO FastOBQ production-parameter microbenchmark
+
+The production-parameter benchmark completed with `PASS`:
+
+| Parameter | Measured/configured value |
+|---|---:|
+| Candidate bitwidths | 3, 4, 5, 8 |
+| Group size | 64 |
+| Block size | 128 |
+| Per-channel | enabled |
+| Symmetric quantization | enabled |
+| Relative damping | 0.01 |
+| Calibration rows | 2,048 |
+| Gate projection | 4.5106 s |
+| Up projection | 3.5183 s |
+| Down projection | 0.8935 s |
+| Total per expert | 8.9224 s |
+| Projected 3,840-expert quantization time | 9.517 hours |
+| Peak allocated GPU memory | 0.184 GiB |
+
+The 9.517-hour figure is a linear projection for the quantization work of 3,840 experts only. It excludes model loading, calibration-data preparation, storage I/O, RCO search, checkpoint materialization, GGUF conversion, importance-matrix generation, and final size-targeted quantization. It is not an end-to-end pipeline ETA.
+
+The benchmark emitted non-fatal warnings for optional TorchAO CUDA/CUTLASS extension libraries that are not usable in this GFX900 environment. The production FastOBQ benchmark itself returned `PASS`.
+
+### RCO WeightStore compatibility finding
+
+The inspected upstream WeightStore indexes files ending in `.pth`, with the filename stem parsed as the bitwidth (for example, `3.pth`, `4.pth`, `5.pth`, and `8.pth`). It can load metadata embedded in those files or from `<bitwidth>-metadata.json` / `<bitwidth>.json` sidecars.
+
+The RCO search runner expects this per-layer candidate structure under its configured `4bit` directory. Before starting search, verify that the FastOBQ stage actually writes this exact structure and that all requested bitwidths exist for every indexed layer. The loader does not automatically treat arbitrary filenames, GGUF files, or Safetensors files as candidate weights.
+
+### GSQ smoke-test history
+
+A one-layer GSQ smoke run completed successfully on 2026-12-06 at approximately 13:52:
+
+- layer 0 normal MLP projections were GPTQ-initialized;
+- routed expert projections were GPTQ-initialized and trained;
+- layer 0 quantized weights were loaded from the generated checkpoint;
+- the run stopped at the configured `--max-layers=1` limit;
+- the log ended with `Training finished.`
+
+Earlier attempts exposed several issues in the then-current code/configuration:
+
+- an expert received no calibration tokens;
+- a timing argument was passed to a wrapper method that did not accept it;
+- an expected expert checkpoint shard was missing;
+- a one-step test hit a zero-division error in the temperature schedule.
+
+Those errors did not recur in the later successful one-layer smoke run. This confirms the tested layer-0 path only; it does not prove that all 30 layers complete successfully.
+
+### Current completion boundary
+
+- **RCO FastOBQ:** production parameters benchmarked successfully on the target GPU; expert-only time projected at approximately 9.5 hours.
+- **GSQ:** one-layer smoke test passed; full-model completion and a validated whole-run ETA remain unverified.
+- **RCO search:** full search duration and end-to-end behavior remain unverified.
+- **Final GGUF:** successful conversion and the requested 13,750 MiB target size remain unverified.
+
+No full 30-layer run and no final 13–14 GB GGUF model have been completed or validated by these tests.
 
 ## Setup
 
