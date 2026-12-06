@@ -24,8 +24,16 @@ LLAMA_CPP_ROOT="$(cd "$LLAMA_CPP_ROOT" && pwd)"
 CONVERTER="${LLAMA_CPP_CONVERTER:-$LLAMA_CPP_ROOT/convert_hf_to_gguf.py}"
 IMATRIX_BIN="${LLAMA_IMATRIX_BIN:-$LLAMA_CPP_ROOT/build/bin/llama-imatrix}"
 QUANTIZE_BIN="${LLAMA_QUANTIZE_BIN:-$LLAMA_CPP_ROOT/build/bin/llama-quantize}"
+DEFAULT_IMATRIX_FILE="/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf"
+if [[ -z "${IMATRIX_FILE:-}" && -f "$DEFAULT_IMATRIX_FILE" ]]; then
+  IMATRIX_FILE="$DEFAULT_IMATRIX_FILE"
+fi
 
-for path in "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" "$TENSOR_TYPES" "$CONVERTER" "$IMATRIX_BIN" "$QUANTIZE_BIN"; do
+REQUIRED_PATHS=("$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" "$TENSOR_TYPES" "$CONVERTER" "$QUANTIZE_BIN")
+if [[ -z "${IMATRIX_FILE:-}" ]]; then
+  REQUIRED_PATHS+=("$IMATRIX_BIN")
+fi
+for path in "${REQUIRED_PATHS[@]}"; do
   if [[ ! -e "$path" ]]; then
     echo "Required file not found: $path" >&2
     exit 2
@@ -35,10 +43,6 @@ done
 mkdir -p "$OUTPUT_DIR"
 BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
 PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
-DEFAULT_IMATRIX_FILE="/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf"
-if [[ -z "${IMATRIX_FILE:-}" && -f "$DEFAULT_IMATRIX_FILE" ]]; then
-  IMATRIX_FILE="$DEFAULT_IMATRIX_FILE"
-fi
 if [[ -n "${IMATRIX_FILE:-}" ]]; then
   IMATRIX="$IMATRIX_FILE"
 else
