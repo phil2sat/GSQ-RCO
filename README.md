@@ -125,6 +125,30 @@ The inspected upstream WeightStore indexes files ending in `.pth`, with the file
 
 The RCO search runner expects this per-layer candidate structure under its configured `4bit` directory. Before starting search, verify that the FastOBQ stage actually writes this exact structure and that all requested bitwidths exist for every indexed layer. The loader does not automatically treat arbitrary filenames, GGUF files, or Safetensors files as candidate weights.
 
+### RCO expert artifact footprint and checkpoint formats
+
+A live-host tensor-footprint calculation for the 3,840 routed experts (22,837,985,280 expert parameters) produced the following storage accounting:
+
+| Artifact set | Bytes | GiB |
+|---|---:|---:|
+| Four FP32 candidate weights (3/4/5/8 bit variants) | 365,407,764,480 | 340.3125 |
+| Quantized weight candidates | 91,351,941,120 | 85.078125 |
+| Scale and zero-point tensors | 11,418,992,640 | 10.634765625 |
+| QParams subtotal (quantized weights + scales/zero-points) | 102,770,933,760 | 95.712890625 |
+| **Combined expert artifacts** | **468,178,698,240** | **436.025390625** |
+
+These values account for expert artifacts only. They exclude the base model, dense projections, filesystem overhead, caches, temporary HF/GGUF files, and required free-space headroom. They are tensor-footprint accounting, not a measurement of filesystem free space; check the target filesystems with `df -h` before a full run.
+
+The current `scripts/run_rco_build.sh` explicitly invokes `run_build_checkpoint.py quant` with `--format fake-quant`, `--group-size 64`, `--symmetric`, and `--no-quant-config`. This path reads the selected `<layer>/<bitwidth>.pth` candidate and writes dense BF16 weights already rounded to the selected quantization grid. It does **not** create a physically packed 3/4/5/8-bit HF checkpoint, and it does not consume the qparams sidecars.
+
+The Python checkpoint builder also implements a `compressed-tensors` path, which requires a matching `<bitwidth>_qparams.pt` sidecar for every layer/bitwidth in the assignment and writes packed integer tensors. The current shell wrapper does not select that path. Consequently, the measured 95.71 GiB QParams subtotal is not consumed by the presently configured fake-quant build stage; it remains relevant if the packed `compressed-tensors` route is selected.
+
+### RCO search CPU-delta transfer behavior
+
+The current `scripts/run_rco_search.sh` passes both `--cpu-deltas` and `--weightstore-cache lazy`. With CPU deltas enabled, the inspected `WeightInterpolation.forward()` implementation calls `.to(device=W.device, dtype=W.dtype, non_blocking=True)` for each delta during each parametrization invocation. There is no persistent device-side delta cache in that implementation. This creates repeated CPU-to-device transfer requests during search and is a plausible performance bottleneck, not yet a measured one.
+
+Do not disable CPU deltas solely from this source inspection: the option reduces persistent GPU-memory use. Measure search step time, transfer overhead, peak allocated/reserved VRAM, host RAM, and swap use before changing the setting.
+
 ### GSQ smoke-test history
 
 A one-layer GSQ smoke run completed successfully on 2026-12-06 at approximately 13:52:
