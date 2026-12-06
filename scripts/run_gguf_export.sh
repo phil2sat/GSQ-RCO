@@ -35,54 +35,63 @@ done
 mkdir -p "$OUTPUT_DIR"
 BF16_GGUF="$OUTPUT_DIR/gemma4-a4b-rco-bf16.gguf"
 PROMPTS="$OUTPUT_DIR/rco-c4-imatrix.txt"
-IMATRIX="${IMATRIX_FILE:-$OUTPUT_DIR/rco-c4.imatrix}"
+DEFAULT_IMATRIX_FILE="/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf"
+if [[ -z "${IMATRIX_FILE:-}" && -f "$DEFAULT_IMATRIX_FILE" ]]; then
+  IMATRIX_FILE="$DEFAULT_IMATRIX_FILE"
+fi
+if [[ -n "${IMATRIX_FILE:-}" ]]; then
+  IMATRIX="$IMATRIX_FILE"
+else
+  IMATRIX="$OUTPUT_DIR/rco-c4.imatrix"
+fi
 FINAL_GGUF="${GGUF_OUTPUT:-/server/models/gemma4-gsq-rco/gemma4-a4b-${TARGET_SIZE}.gguf}"
 mkdir -p "$(dirname "$FINAL_GGUF")"
 
 if [[ "${FORCE:-0}" != "1" ]]; then
-  for path in "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"; do
+  if [[ -n "${IMATRIX_FILE:-}" ]]; then
+    CHECK_OUTPUTS=("$BF16_GGUF" "$FINAL_GGUF")
+  else
+    CHECK_OUTPUTS=("$BF16_GGUF" "$PROMPTS" "$IMATRIX" "$FINAL_GGUF")
+  fi
+  for path in "${CHECK_OUTPUTS[@]}"; do
     if [[ -e "$path" ]]; then
       echo "Output already exists: $path" >&2
       echo "Set FORCE=1 to replace generated files." >&2
       exit 2
     fi
   done
-  if [[ -z "${IMATRIX_FILE:-}" && -e "$IMATRIX" ]]; then
-    echo "Output already exists: $IMATRIX" >&2
-    echo "Set FORCE=1 to replace generated files." >&2
-    exit 2
-  fi
 fi
 
 if [[ -n "${IMATRIX_FILE:-}" && ! -f "$IMATRIX_FILE" ]]; then
   echo "Supplied importance matrix not found: $IMATRIX_FILE" >&2
+  echo "Set IMATRIX_FILE to another existing matrix or remove the default file to generate one from C4." >&2
   exit 2
 fi
 
 if [[ "${FORCE:-0}" == "1" ]]; then
-  rm -f "$BF16_GGUF" "$PROMPTS" "$FINAL_GGUF"
+  rm -f "$BF16_GGUF" "$FINAL_GGUF"
   if [[ -z "${IMATRIX_FILE:-}" ]]; then
-    rm -f "$IMATRIX"
+    rm -f "$PROMPTS" "$IMATRIX"
   fi
 fi
 
 echo "[1/4] Convert the RCO fake-quant BF16 checkpoint to GGUF."
 python "$CONVERTER" "$MODEL_DIR" --outfile "$BF16_GGUF" --outtype bf16
 
-echo "[2/4] Export prompts using the official RCO C4 loader."
-python "$ROOT/integration/export_rco_calibration.py" \
-  --rco-root "$ROOT/vendor/RCO" \
-  --model "$MODEL" \
-  --dataset c4 \
-  --tokens "$IMATRIX_TOKENS" \
-  --sequence-length "$SEQUENCE_LENGTH" \
-  --output "$PROMPTS"
-
-if [[ -z "${IMATRIX_FILE:-}" ]]; then
+if [[ -n "${IMATRIX_FILE:-}" ]]; then
+  echo "[2/4] Reuse supplied model-matched importance matrix: $IMATRIX"
+  echo "[3/4] Skip C4 prompt export and llama-imatrix generation."
+else
+  echo "[2/4] Export prompts using the official RCO C4 loader."
+  python "$ROOT/integration/export_rco_calibration.py" \
+    --rco-root "$ROOT/vendor/RCO" \
+    --model "$MODEL" \
+    --dataset c4 \
+    --tokens "$IMATRIX_TOKENS" \
+    --sequence-length "$SEQUENCE_LENGTH" \
+    --output "$PROMPTS"
   echo "[3/4] Build llama.cpp importance matrix."
   "$IMATRIX_BIN" -m "$BF16_GGUF" -f "$PROMPTS" -o "$IMATRIX" -c "$SEQUENCE_LENGTH"
-else
-  echo "[3/4] Use supplied importance matrix: $IMATRIX"
 fi
 
 echo "[4/4] Quantize to the requested GGUF file-size budget."
