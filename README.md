@@ -146,7 +146,7 @@ For every remote task:
 - The GSQ layer-0 smoke test passed. No full 30-layer GSQ run has been validated.
 - Full RCO search performance, the final HF/GGUF export, and the 13,750 MiB final GGUF have not yet been validated.
 
-**Next continuation step:** verify the `/server/models` mount, free capacity, write permissions, and real read/write throughput through the SSH bridge. Then inspect existing RCO files before deciding whether to resume or start the production FastOBQ database run. Do not repeat completed microbenchmarks or the successful layer-0 smoke test without a reason.
+**Remote execution boundary:** The SSH bridge is available only for tasks the user explicitly asks to execute remotely. Do not initiate SSH commands, diagnostics, profiling, or other remote jobs proactively. The request format and approval rules above apply whenever the user explicitly requests remote execution.
 
 ## GFX900 runtime: mandatory isolated TheRock environment
 
