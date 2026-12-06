@@ -17,10 +17,72 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 | Large HF/GGUF intermediates | `/daten/gemma4-gsq-rco` |
 | Hugging Face dataset cache | `/daten/huggingface` |
 | GGUF target size | `13750MiB` |
-| Runtime dtype | BF16 |
+| Runtime dtype | FP32 (GFX900 runtime baseline) |
 | RCO group size | 64 |
 
 All paths can be overridden with the environment variables used by the scripts.
+
+
+## GFX900 runtime: mandatory isolated TheRock environment
+
+The Radeon Pro WX 9100 runs this project only through the dedicated environment maintained by [phil2sat/triton-gfx900](https://github.com/phil2sat/triton-gfx900), branch `work/gfx900-flash-attention`.
+
+Activate it with:
+
+```bash
+source ~/therock/activate axolotl
+```
+
+This selects the managed TheRock SDK, its managed CPython 3.12 base, and the Axolotl overlay at `~/therock/apps/axolotl/.venv`. The overlay reuses the base PyTorch/ROCm/Triton packages through its TheRock bridge. The pinned stack currently documents TheRock/ROCm 10.2.0, PyTorch 2.15.0, patched Triton 3.9.0, and the GFX900 FlashAttention-2 patch.
+
+**Do not use the system Python, a system-wide ROCm installation, or `/opt/rocm` anywhere in setup, preflight, calibration, search, checkpoint building, or GGUF export.** Do not install system ROCm packages to satisfy this project. The host AMDGPU kernel driver and device permissions remain host dependencies; the user-space compiler/runtime and Python stack must come from `~/therock`.
+
+Every pipeline entry point sources `scripts/runtime.sh`. That script:
+
+- removes `/opt/rocm` entries from common executable, linker, compiler, and pkg-config search paths before activation;
+- sources `$HOME/therock/activate axolotl`;
+- requires `~/therock/apps/axolotl/.venv/bin/python` to be the selected Python;
+- disables user-site packages and rejects an interpreter whose base prefix is outside `~/therock`;
+- resolves the SDK with `~/therock/.venv/bin/rocm-sdk` and verifies that `ROCM_PATH` and `HIP_PATH` point to that SDK;
+- imports PyTorch and verifies that it is a HIP build before allowing a pipeline stage to continue.
+
+The runtime sets `PYTORCH_ROCM_ARCH=gfx900` and enables the GFX900 FlashAttention patch through the TheRock activation helper. The specialized Raon MLA kernel in that repository is specific to its documented MLA tensor layout; it must not be assumed to accelerate Gemma 4 attention automatically. Unsupported FlashAttention call shapes use the repository's correctness-first fallback. Gemma 4's actual attention dispatch must be measured independently.
+
+The base TheRock repository and its active branch are part of the reproducibility record:
+
+- Repository: [phil2sat/triton-gfx900](https://github.com/phil2sat/triton-gfx900)
+- Branch: `work/gfx900-flash-attention`
+- Runtime activation: `source ~/therock/activate axolotl`
+- Required Python: `~/therock/apps/axolotl/.venv/bin/python`
+- Required SDK resolver: `~/therock/.venv/bin/rocm-sdk`
+
+## FP32 runtime choice and runtime estimation
+
+FP32 is the deliberate GFX900 quantization runtime baseline in this integration. The current GSQ FP32 patch changes the model and Gumbel-logit defaults to FP32, restores floating checkpoint tensors into the configured dtype, keeps router-cache tensors in FP32, and converts RCO search deltas to FP32. It also adds optional GSQ step-level timing.
+
+This is a throughput/runtime decision for the current WX 9100 workflow: the previous BF16 path was not the fastest practical path for the relevant quantization kernels on this GFX900 stack. The purpose of the FP32 change is to reduce end-to-end wall time and obtain an early, measured runtime estimate before committing to all 30 decoder layers. FP32 is not claimed to be universally faster for every operation; the first-layer benchmark must confirm the actual performance of this exact model, kernel dispatch, sequence length, and runtime build.
+
+Enable the existing GSQ step instrumentation with:
+
+```bash
+GSQ_STEP_TIMING=1 GSQ_STEP_TIMING_LIMIT=3 bash scripts/run_gsq.sh
+```
+
+The timing records split optimizer work into zero-grad, quantizer forward, reference forward, quantized forward, loss, backward, and optimizer-step phases, and report peak allocated/reserved VRAM. The Gemma adapter also records per-expert calibration routing counts. These records are diagnostic measurements, not yet a complete layer ETA estimator.
+
+Before a full run, execute a one-layer/one-expert smoke benchmark and retain:
+- model revision and configuration;
+- TheRock, PyTorch, HIP, Triton, and FlashAttention versions;
+- exact calibration sample count and sequence length;
+- per-expert routed token counts;
+- warm-up and measured step times;
+- per-phase timing and peak allocated/reserved VRAM;
+- elapsed calibration, quantizer initialization, training, and checkpoint-write times.
+
+Estimate full runtime from measured work rather than multiplying one arbitrary step by 30. Gemma 4 has routed experts, and expert token counts vary by layer; report dense-layer time separately from per-expert time and include calibration, initialization, validation, checkpoint I/O, RCO search, and GGUF export. A useful ETA requires at least one representative MoE layer and one dense layer. Do not start the full 30-layer run until the measured estimate is acceptable.
+
+**Current implementation boundary:** `GSQ_STEP_TIMING=1` provides step-phase timing and memory telemetry, but the repository does not yet produce a validated automatic whole-layer or whole-run ETA. The first hardware benchmark is required to establish the actual rate on the target WX 9100.
+
 
 ## Setup
 
@@ -33,7 +95,7 @@ bash scripts/preflight.sh
 
 `bootstrap.sh` clones upstream GSQ and RCO and installs the adapters. It does not replace the existing ROCm PyTorch installation or install the CUDA-pinned upstream RCO requirements.
 
-The preflight checks the local model configuration, the fused expert/router tensors in the safetensors index, the required Python packages, ROCm visibility, and a BF16 linear operation.
+The preflight checks the local model configuration, the fused expert/router tensors in the safetensors index, the required Python packages, ROCm visibility, and an FP32 linear operation. All pipeline commands source `scripts/runtime.sh`, which activates the isolated TheRock Axolotl overlay and rejects system ROCm/Python paths.
 
 ## Run both upstream pipelines
 
@@ -71,7 +133,7 @@ bash scripts/run_rco_pipeline.sh
 
 The stages are:
 
-1. Upstream RCO FastOBQ calibration and quantization for each routed expert, with 3/4/5/8-bit candidates. Dense MLP and attention weights stay BF16 for the Q8_0 GGUF stage.
+1. Upstream RCO FastOBQ calibration and quantization for each routed expert, with 3/4/5/8-bit candidates. Dense MLP and attention weights stay FP32 in the HF intermediate; the GGUF export maps them to Q8_0.
 2. Upstream RCO projected-Gumbel bitwidth search, grouped per expert.
 3. RCO fake-quant HF checkpoint materialization.
 4. GGUF conversion, importance-matrix generation from the official RCO C4 loader, and size-targeted llama.cpp quantization.
