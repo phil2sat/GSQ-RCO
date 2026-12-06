@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/runtime.sh"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_DIR="${RCO_BUILD_DIR:-/daten/gemma4-gsq-rco/rco-hf}"
 OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/daten/gemma4-gsq-rco/gguf-work}"

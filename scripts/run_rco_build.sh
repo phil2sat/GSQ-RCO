@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/runtime.sh"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 DATA_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"

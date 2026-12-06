@@ -8,6 +8,10 @@ import os
 import runpy
 import sys
 from pathlib import Path
+try:
+    from .fp32_gsq_patch import patch_rco_search_deltas
+except ImportError:
+    from fp32_gsq_patch import patch_rco_search_deltas
 
 
 def _patch_grouping(grouping_module) -> None:
@@ -93,8 +97,31 @@ def _patch_grouping(grouping_module) -> None:
     grouping_module.build_moe_per_expert_groups = build_moe_per_expert_groups
 
 
+def patch_rco_quantizer_source(source: str) -> str:
+    """Resolve Gemma 4 text-model context before reading its position limit."""
+    old = (
+        "    args.calibration_sequence_length = args.calibration_sequence_length or "
+        "model.config.max_position_embeddings\n"
+    )
+    new = (
+        "    text_config = getattr(model.config, \"text_config\", None)\n"
+        "    if text_config is None:\n"
+        "        text_config = model.config\n"
+        "    args.calibration_sequence_length = args.calibration_sequence_length or "
+        "text_config.max_position_embeddings\n"
+    )
+    if new in source:
+        return source
+    if old not in source:
+        raise SystemExit(
+            "Unsupported upstream RCO run_quantize.py: could not locate the "
+            "Gemma 4 max-position-length compatibility anchor."
+        )
+    return source.replace(old, new, 1)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(add_help=True)
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--rco-root", type=Path, required=True)
     parser.add_argument("command", choices=("quantize", "search"))
     known, remainder = parser.parse_known_args()
@@ -123,23 +150,9 @@ def main() -> int:
 
         target = root / "run_quantize.py"
         source = target.read_text(encoding="utf-8")
-        old = (
-            "args.calibration_sequence_length = args.calibration_sequence_length or "
-            "model.config.max_position_embeddings"
-        )
-        new = (
-            "_text_config = getattr(model.config, 'text_config', model.config)\n"
-            "    args.calibration_sequence_length = args.calibration_sequence_length or "
-            "_text_config.max_position_embeddings"
-        )
-        if old in source:
-            source = source.replace(old, new, 1)
-            target.write_text(source, encoding="utf-8")
-        elif "_text_config = getattr(model.config, 'text_config', model.config)" not in source:
-            raise SystemExit(
-                "Unsupported upstream RCO run_quantize.py: could not locate the "
-                "Gemma 4 max-position-length compatibility anchor."
-            )
+        patched_source = patch_rco_quantizer_source(source)
+        if patched_source != source:
+            target.write_text(patched_source, encoding="utf-8")
         runpy.run_path(str(target), run_name="__main__")
         return 0
 
@@ -150,11 +163,18 @@ def main() -> int:
 
     _patch_grouping(grouping_module)
 
+    search_quant_source = root / "src" / "search" / "quant.py"
+    original_search_quant = search_quant_source.read_text(encoding="utf-8")
+    patched_search_quant = patch_rco_search_deltas(original_search_quant)
+    if patched_search_quant != original_search_quant:
+        search_quant_source.write_text(patched_search_quant, encoding="utf-8")
+        print("Applied FP32 RCO search-delta precision patch", flush=True)
+
     original_load_model = models_module.load_model
 
     def load_model_with_single_gpu_offload(
         model_path,
-        dtype="bfloat16",
+        dtype="float32",
         device_map="balanced",
         max_memory=None,
         offload_folder=None,
@@ -165,7 +185,7 @@ def main() -> int:
             and max_memory is None
         ):
             gpu_gb = float(os.environ.get("RCO_GPU_MEMORY_GB", "12"))
-            cpu_gb = float(os.environ.get("RCO_CPU_MEMORY_GB", "80"))
+            cpu_gb = float(os.environ.get("RCO_CPU_MEMORY_GB", "20"))
             max_memory = {
                 0: int(gpu_gb * 1024**3),
                 "cpu": int(cpu_gb * 1024**3),

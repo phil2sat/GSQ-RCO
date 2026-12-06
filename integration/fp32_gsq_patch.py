@@ -1,0 +1,649 @@
+"""Idempotent FP32 runtime patches for the pinned upstream GSQ checkout."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+def _replace_once(source: str, old: str, new: str, label: str) -> str:
+    if new in source:
+        return source
+    if old not in source:
+        raise RuntimeError(f"Missing patch anchor: {label}")
+    return source.replace(old, new, 1)
+
+
+def patch_activation_cache(source: str) -> str:
+    start = source.index("def create_dict(")
+    end = source.index("\ndef _cleanup_act_cache_mmap", start)
+    current = source[start:end]
+    if "element_size = torch.empty((), dtype=dtype).element_size()" in current:
+        return source
+    replacement = '''def create_dict(num_samples, seqlen, hidden_size, dtype, mmap_dir=None, mmap_threshold_bytes=2 * 1024 ** 3):
+    element_size = torch.empty((), dtype=dtype).element_size()
+    nbytes = num_samples * seqlen * hidden_size * element_size
+    if mmap_dir is not None and nbytes > mmap_threshold_bytes:
+        import numpy as np
+        os.makedirs(mmap_dir, exist_ok=True)
+        path = os.path.join(mmap_dir, f"act_{os.getpid()}_{num_samples}x{seqlen}x{hidden_size}.bin")
+        arr = np.memmap(
+            path,
+            dtype="uint8",
+            mode="w+",
+            shape=(num_samples, seqlen, hidden_size * element_size),
+        )
+        inps = torch.from_numpy(arr).view(dtype)
+        return {"input": inps, "_mmap_path": path}
+    inps = torch.zeros((num_samples, seqlen, hidden_size), dtype=dtype, device="cpu")
+    return {"input": inps}
+'''
+    return source[:start] + replacement.rstrip() + source[end:]
+
+
+def patch_config_defaults(source: str) -> str:
+    source = _replace_once(
+        source,
+        '    dtype: str = "bfloat16"',
+        '    dtype: str = "float32"',
+        "GSQ model dtype default",
+    )
+    source = _replace_once(
+        source,
+        '    logits_dtype: str = "bfloat16"',
+        '    logits_dtype: str = "float32"',
+        "GSQ logits dtype default",
+    )
+    return source
+
+
+def patch_base_loading(source: str) -> str:
+    source = _replace_once(
+        source,
+        'with safe_open(shard, framework="pt", device=str(self.device)) as f:',
+        'with safe_open(shard, framework="pt", device="cpu") as f:',
+        "load source tensors on CPU before explicit dtype conversion",
+    )
+    source = _replace_once(
+        source,
+        '                    set_module_tensor_to_device(self.model, model_name, self.device, value=t, dtype=t.dtype)\n',
+        '                    target_dtype = self.dtype if t.is_floating_point() else t.dtype\n'
+        '                    set_module_tensor_to_device(self.model, model_name, self.device, value=t, dtype=target_dtype)\n',
+        "cast floating checkpoint tensors to configured model dtype",
+    )
+    return source
+
+
+def patch_router_cache(source: str) -> str:
+    old = "weight_dtype=torch.bfloat16"
+    new = "weight_dtype=torch.float32"
+    count = source.count(old)
+    if count == 0 and source.count(new) == 2:
+        return source
+    if count != 2:
+        raise RuntimeError(f"Expected two BF16 router-cache defaults, found {count}")
+    return source.replace(old, new)
+
+
+def patch_step_timing_base(source: str) -> str:
+    start = source.index("    def calculate_mse(")
+    end = source.index("    def forward_with_quantized(", start)
+    current = source[start:end]
+    if "step_timing=None" in current:
+        return source
+    method = '''    def calculate_mse(
+        self,
+        batch,
+        quantized_weights,
+        self_attn,
+        validation=False,
+        accumulation_steps=1,
+        step_timing=None,
+    ):
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            phase_start = time.perf_counter()
+        with torch.no_grad():
+            out_fp = self.forward_with_quantized(batch, None, self_attn)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["reference_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        out_q = self.forward_with_quantized(batch, quantized_weights, self_attn)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["quantized_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        mse = self.loss_fn(out_q, out_fp)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["loss"] += time.perf_counter() - phase_start
+
+        if not validation:
+            if step_timing is not None:
+                phase_start = time.perf_counter()
+            (mse / accumulation_steps).backward()
+            if step_timing is not None:
+                torch.cuda.synchronize(self.device)
+                step_timing["backward"] += time.perf_counter() - phase_start
+
+        return mse.item()
+
+'''
+    return source[:start] + method + source[end:]
+
+
+def patch_step_timing_trainer(source: str) -> str:
+    if "GSQ_STEP_TIMING" in source:
+        return source
+    if "import os\n" not in source:
+        source = source.replace("import math\n", "import math\nimport os\n", 1)
+    start = source.index("    def train_step(")
+    end = source.index("    def _build_weights(", start)
+    method = '''    def train_step(self, batch, temperature, scale, microbatch_size):
+        timing_enabled = os.environ.get("GSQ_STEP_TIMING", "0") == "1"
+        timings = None
+        if timing_enabled:
+            timings = {
+                "zero_grad": 0.0,
+                "quantizer_forward": 0.0,
+                "reference_forward": 0.0,
+                "quantized_forward": 0.0,
+                "loss": 0.0,
+                "backward": 0.0,
+                "optimizer_step": 0.0,
+            }
+            torch.cuda.reset_peak_memory_stats(self.device)
+            torch.cuda.synchronize(self.device)
+            phase_start = time.perf_counter()
+
+        self.optimizer.zero_grad(set_to_none=True)
+        if timings is not None:
+            torch.cuda.synchronize(self.device)
+            timings["zero_grad"] += time.perf_counter() - phase_start
+
+        batch_size, seq_len, hidden_dim = batch.shape
+        accumulation_steps = max(1, batch_size // microbatch_size)
+        total_loss = 0.0
+
+        for i in range(accumulation_steps):
+            micro_batch = batch[i * microbatch_size:(i + 1) * microbatch_size]
+            quantized_weights = {}
+
+            if timings is not None:
+                phase_start = time.perf_counter()
+            for tensor_name, quantizer in self.quantizers.items():
+                if self.use_dist and self.model.is_moe:
+                    prefix, leaf = tensor_name.rsplit(".", 1)
+                    if prefix not in quantized_weights:
+                        quantized_weights[prefix] = {}
+                    quantized_weights[prefix][leaf] = quantizer.forward(temperature, scale)
+                else:
+                    quantized_weights[tensor_name] = quantizer.forward(temperature, scale)
+            if timings is not None:
+                torch.cuda.synchronize(self.device)
+                timings["quantizer_forward"] += time.perf_counter() - phase_start
+
+            soft_loss = self.model.calculate_mse(
+                micro_batch.to(self.device),
+                quantized_weights,
+                self.train_attn,
+                accumulation_steps=accumulation_steps,
+                step_timing=timings,
+            )
+            total_loss += soft_loss / accumulation_steps
+
+        if timings is not None:
+            phase_start = time.perf_counter()
+        self.scheduler.step()
+        if not self.model.is_moe and self.use_dist:
+            self.average_grads()
+        self.optimizer.step()
+        if timings is not None:
+            torch.cuda.synchronize(self.device)
+            timings["optimizer_step"] += time.perf_counter() - phase_start
+
+        quantized_weights.clear()
+        if self.use_dist:
+            pg = dist.group.WORLD
+            t = torch.tensor(total_loss, device=self.device, dtype=torch.float32)
+            if self.model.is_moe:
+                dist.all_reduce(t, op=dist.ReduceOp.SUM, group=pg)
+            else:
+                dist.all_reduce(t, op=dist.ReduceOp.AVG, group=pg)
+            total_loss = t.item()
+
+        if timings is not None:
+            step_idx = int(getattr(self, "_step_timing_counter", 0)) + 1
+            self._step_timing_counter = step_idx
+            limit = int(os.environ.get("GSQ_STEP_TIMING_LIMIT", "3"))
+            if step_idx <= limit:
+                expert_id = "dense"
+                for name in self.quantizers:
+                    if ".experts." in name:
+                        expert_id = name.split(".experts.", 1)[1].split(".", 1)[0]
+                        break
+                free_vram, total_vram = torch.cuda.mem_get_info(self.device)
+                peak_alloc = torch.cuda.max_memory_allocated(self.device) / (1024 ** 3)
+                peak_reserved = torch.cuda.max_memory_reserved(self.device) / (1024 ** 3)
+                values = {key: value * 1000.0 for key, value in timings.items()}
+                total_ms = sum(values.values())
+                print(
+                    f"[GSQ_STEP_TIMING] layer={self.model.current_layer_idx} "
+                    f"expert={expert_id} step={step_idx} "
+                    f"zero_grad_ms={values['zero_grad']:.2f} "
+                    f"quantizer_forward_ms={values['quantizer_forward']:.2f} "
+                    f"reference_forward_ms={values['reference_forward']:.2f} "
+                    f"quantized_forward_ms={values['quantized_forward']:.2f} "
+                    f"loss_ms={values['loss']:.2f} backward_ms={values['backward']:.2f} "
+                    f"optimizer_step_ms={values['optimizer_step']:.2f} total_ms={total_ms:.2f} "
+                    f"peak_alloc_gib={peak_alloc:.3f} peak_reserved_gib={peak_reserved:.3f} "
+                    f"free_vram_gib={free_vram / (1024 ** 3):.3f} "
+                    f"total_vram_gib={total_vram / (1024 ** 3):.3f}",
+                    flush=True,
+                )
+
+        return total_loss
+
+'''
+    return source[:start] + method + source[end:]
+
+
+def patch_gemma_adapter(source: str) -> str:
+    if "def _expert_ids_to_train(self)" not in source:
+        marker = "    def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):\n"
+        methods = '''    def _log_expert_routing(self, route_batches):
+        """Record calibration-token counts for every routed expert."""
+        import json
+        counts = torch.zeros(self.num_experts, dtype=torch.long)
+        for routes in route_batches:
+            counts += torch.bincount(
+                routes.reshape(-1).long(), minlength=self.num_experts
+            )[:self.num_experts]
+        values = counts.tolist()
+        zero = [index for index, count in enumerate(values) if count == 0]
+        ordered = sorted(values)
+        if self.rank == 0:
+            print(
+                f"[Routing] layer={self.current_layer_idx} min={ordered[0]} "
+                f"median={ordered[len(ordered) // 2]} max={ordered[-1]} "
+                f"zero_experts={zero}",
+                flush=True,
+            )
+            runtime = os.environ.get("GSQ_RUNTIME")
+            if runtime:
+                os.makedirs(runtime, exist_ok=True)
+                path = os.path.join(runtime, f"routing_layer{self.current_layer_idx}.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {"layer": self.current_layer_idx, "tokens_per_expert": values, "zero_experts": zero},
+                        handle,
+                    )
+
+    def _expert_ids_to_train(self):
+        """Restrict expert training for isolated diagnostics when explicitly requested."""
+        raw = os.environ.get("GSQ_EXPERT_IDS", "").strip()
+        if not raw:
+            return range(self.num_experts)
+        ids = [int(value.strip()) for value in raw.split(",") if value.strip()]
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("GSQ_EXPERT_IDS must contain unique expert IDs")
+        if any(value < 0 or value >= self.num_experts for value in ids):
+            raise ValueError(f"GSQ_EXPERT_IDS must be in [0, {self.num_experts - 1}]")
+        return ids
+
+'''
+        if marker not in source:
+            raise RuntimeError("Missing Gemma adapter insertion point")
+        source = source.replace(marker, methods + marker, 1)
+    if "self._log_expert_routing(route_batches)" not in source:
+        source = _replace_once(
+            source,
+            "        self._expert_calibration_cache = (hidden_batches, route_batches)\n",
+            "        self._log_expert_routing(route_batches)\n        self._expert_calibration_cache = (hidden_batches, route_batches)\n",
+            "Gemma routing diagnostics",
+        )
+    if "for expert_id in self._expert_ids_to_train():" not in source:
+        source = _replace_once(
+            source,
+            "            expert_gptq_losses = []\n            for expert_id in range(self.num_experts):\n",
+            "            expert_gptq_losses = []\n            for expert_id in self._expert_ids_to_train():\n",
+            "selectable expert training loop",
+        )
+    source = _replace_once(
+        source,
+        "            dtype=tensor.dtype,\n",
+        "            dtype=self.dtype if tensor.is_floating_point() else tensor.dtype,\n",
+        "Gemma checkpoint restore dtype",
+    )
+    return source
+
+
+def patch_gemma_calculate_mse(source: str) -> str:
+    if "import time\n" not in source:
+        if "import torch\n" not in source:
+            raise RuntimeError("Gemma adapter torch import anchor not found")
+        source = source.replace("import torch\n", "import torch\nimport time\n", 1)
+
+    start = source.index("    def calculate_mse(")
+    end = source.index("    def _virtual_expert_linear(", start)
+    current = source[start:end]
+    if "step_timing=None" in current and "step_timing=step_timing" in current:
+        return source
+
+    method = '''    def calculate_mse(
+        self,
+        batch,
+        quantized_weights,
+        self_attn=False,
+        validation=False,
+        accumulation_steps=1,
+        step_timing=None,
+    ):
+        if self_attn:
+            return super().calculate_mse(
+                batch,
+                quantized_weights,
+                self_attn=True,
+                validation=validation,
+                accumulation_steps=accumulation_steps,
+                step_timing=step_timing,
+            )
+
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            phase_start = time.perf_counter()
+        with torch.no_grad():
+            reference = self._feedforward(batch, None)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["reference_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        quantized = self._feedforward(batch, quantized_weights)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["quantized_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        loss = self.loss_fn(quantized, reference)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["loss"] += time.perf_counter() - phase_start
+
+        if not validation:
+            if step_timing is not None:
+                phase_start = time.perf_counter()
+            (loss / accumulation_steps).backward()
+            if step_timing is not None:
+                torch.cuda.synchronize(self.device)
+                step_timing["backward"] += time.perf_counter() - phase_start
+        return loss.item()
+
+'''
+    return source[:start] + method + source[end:]
+
+def patch_gemma_sparse_expert_mse(source: str) -> str:
+    if "def _calculate_single_expert_mse(" in source and "return_components=False" in source:
+        return source
+
+    old_signature = "    def _expert_moe(self, layer, residual, weights=None):\n"
+    new_signature = "    def _expert_moe(self, layer, residual, weights=None, return_components=False):\n"
+    if old_signature not in source:
+        raise RuntimeError("Gemma expert-MoE signature anchor not found")
+    source = source.replace(old_signature, new_signature, 1)
+
+    old_return = "        return layer.post_feedforward_layernorm_2(output).reshape_as(residual)\n"
+    new_return = "        if return_components:\n            return output, expert_input, top_weights, top_indices\n        return layer.post_feedforward_layernorm_2(output).reshape_as(residual)\n"
+    if old_return not in source:
+        raise RuntimeError("Gemma expert-MoE output anchor not found")
+    source = source.replace(old_return, new_return, 1)
+
+    helper = '''    def _calculate_single_expert_mse(
+        self,
+        batch,
+        quantized_weights,
+        expert_id,
+        validation=False,
+        accumulation_steps=1,
+        step_timing=None,
+    ):
+        layer = self.get_layer_module(self.current_layer_idx)
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            phase_start = time.perf_counter()
+
+        with torch.no_grad():
+            dense_output = self._dense_mlp(layer, batch, None)
+            dense_output = layer.post_feedforward_layernorm_1(dense_output)
+            base_sum, expert_input, top_weights, top_indices = self._expert_moe(
+                layer, batch, None, return_components=True
+            )
+            reference_expert = layer.post_feedforward_layernorm_2(base_sum).reshape_as(batch)
+            reference = (
+                batch + layer.post_feedforward_layernorm(dense_output + reference_expert)
+            ) * layer.layer_scalar
+
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["reference_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        route_matches = top_indices == expert_id
+        token_idx = torch.nonzero(
+            route_matches.any(dim=-1), as_tuple=False
+        ).flatten()
+
+        if token_idx.numel() == 0:
+            zero_loss = batch.new_zeros(())
+            for value in quantized_weights.values():
+                tensor = value[0] if isinstance(value, tuple) else value
+                zero_loss = zero_loss + tensor.sum() * 0.0
+            if step_timing is not None:
+                torch.cuda.synchronize(self.device)
+                step_timing["quantized_forward"] += time.perf_counter() - phase_start
+            if not validation:
+                (zero_loss / accumulation_steps).backward()
+            return zero_loss.item()
+
+        route_slots = route_matches.index_select(0, token_idx).to(torch.int64).argmax(dim=-1)
+        route_weights = top_weights[token_idx, route_slots].to(expert_input.dtype)
+        expert_x = expert_input.index_select(0, token_idx)
+        experts = layer.experts
+        intermediate = self.fused_expert_intermediate_size
+        prefix = f"{self.get_current_layer()}.experts.{expert_id}"
+
+        gate_fallback = experts.gate_up_proj[expert_id, :intermediate, :]
+        up_fallback = experts.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
+        down_fallback = experts.down_proj[expert_id, :, :]
+        gate_weight = self._weight(quantized_weights, f"{prefix}.gate_proj", gate_fallback)
+        up_weight = self._weight(quantized_weights, f"{prefix}.up_proj", up_fallback)
+        down_weight = self._weight(quantized_weights, f"{prefix}.down_proj", down_fallback)
+
+        with torch.no_grad():
+            reference_gate = F.linear(expert_x, gate_fallback)
+            reference_up = F.linear(expert_x, up_fallback)
+            reference_hidden = experts.act_fn(reference_gate) * reference_up
+            reference_output = F.linear(reference_hidden, down_fallback)
+
+        quantized_gate = F.linear(expert_x, gate_weight)
+        quantized_up = F.linear(expert_x, up_weight)
+        quantized_hidden = experts.act_fn(quantized_gate) * quantized_up
+        quantized_output = F.linear(quantized_hidden, down_weight)
+
+        delta = (quantized_output - reference_output) * route_weights.unsqueeze(-1)
+        adjusted_sum = base_sum.index_add(0, token_idx, delta)
+        adjusted_expert = layer.post_feedforward_layernorm_2(adjusted_sum).reshape_as(batch)
+        quantized = (
+            batch + layer.post_feedforward_layernorm(dense_output + adjusted_expert)
+        ) * layer.layer_scalar
+
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["quantized_forward"] += time.perf_counter() - phase_start
+            phase_start = time.perf_counter()
+
+        hidden_size = reference.shape[-1]
+        reference_rows = reference.reshape(-1, hidden_size).index_select(0, token_idx)
+        quantized_rows = quantized.reshape(-1, hidden_size).index_select(0, token_idx)
+        loss = (quantized_rows - reference_rows).square().sum() / reference.numel()
+
+        if step_timing is not None:
+            torch.cuda.synchronize(self.device)
+            step_timing["loss"] += time.perf_counter() - phase_start
+
+        if not validation:
+            if step_timing is not None:
+                phase_start = time.perf_counter()
+            (loss / accumulation_steps).backward()
+            if step_timing is not None:
+                torch.cuda.synchronize(self.device)
+                step_timing["backward"] += time.perf_counter() - phase_start
+        return loss.item()
+
+'''
+    marker = "    def calculate_mse(\n"
+    if marker not in source:
+        raise RuntimeError("Gemma calculate_mse insertion anchor not found")
+    source = source.replace(marker, helper + marker, 1)
+
+    method_start = source.index(marker)
+    method_end = source.index("    def _virtual_expert_linear(", method_start)
+    method = source[method_start:method_end]
+    dispatch_anchor = "        if self_attn:\n"
+    dispatch = '''        expert_ids = {
+            key.split(".experts.", 1)[1].split(".", 1)[0]
+            for key in quantized_weights
+            if ".experts." in key
+        }
+        if not self_attn and len(expert_ids) == 1 and len(quantized_weights) == 3:
+            expert_id = int(next(iter(expert_ids)))
+            return self._calculate_single_expert_mse(
+                batch,
+                quantized_weights,
+                expert_id,
+                validation=validation,
+                accumulation_steps=accumulation_steps,
+                step_timing=step_timing,
+            )
+
+'''
+    if dispatch_anchor not in method:
+        raise RuntimeError("Gemma calculate_mse dispatch anchor not found")
+    method = method.replace(dispatch_anchor, dispatch + dispatch_anchor, 1)
+    return source[:method_start] + method + source[method_end:]
+
+def patch_gemma_sparse_expert_load(source: str) -> str:
+    old = '''            base = f"{self.layer_prefix}.{self.current_layer_idx}.experts"
+            for expert_id in range(self.num_experts):
+'''
+    new = '''            base = f"{self.layer_prefix}.{self.current_layer_idx}.experts"
+            for expert_id in self._expert_ids_to_train():
+'''
+    if new in source:
+        return source
+    if old not in source:
+        raise RuntimeError("Gemma expert checkpoint reload anchor not found")
+    return source.replace(old, new, 1)
+
+def patch_gumbel_backward_timing(source: str) -> str:
+    if "import os\n" not in source:
+        source = source.replace("import torch\n", "import torch\nimport os\n", 1)
+        if "import os\n" not in source:
+            raise RuntimeError("Gumbel quantizer os import anchor not found")
+    if "GSQ_QUANT_BACKWARD_TIMING" in source:
+        return source
+    start = source.index("    def backward(ctx, grad_output):")
+    end = source.index("        return grad_quant_logits.float()", start)
+    method = source[start:end]
+
+    method = method.replace(
+        "    def backward(ctx, grad_output):\n",
+        "    def backward(ctx, grad_output):\n"
+        "        timing_enabled = os.environ.get(\"GSQ_STEP_TIMING\", \"0\") == \"1\"\n"
+        "        if timing_enabled:\n"
+        "            import time as _gsq_time\n"
+        "            torch.cuda.synchronize(ctx.device)\n"
+        "            _gsq_t0 = _gsq_time.perf_counter()\n",
+        1,
+    )
+    soft_anchor = "            soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)\n"
+    if soft_anchor not in method:
+        raise RuntimeError("Gumbel backward soft-output anchor not found")
+    method = method.replace(
+        soft_anchor,
+        soft_anchor
+        + "        if timing_enabled:\n"
+        + "            torch.cuda.synchronize(device)\n"
+        + "            _gsq_rng_soft_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+        + "            _gsq_t0 = _gsq_time.perf_counter()\n",
+        1,
+    )
+    scale_anchor = "        grad_scales.scatter_add_(1, expand_idx, g_scale_per_col.to(scales.dtype))\n"
+    if scale_anchor not in method:
+        raise RuntimeError("Gumbel backward scale-gradient anchor not found")
+    method = method.replace(
+        scale_anchor,
+        scale_anchor
+        + "        if timing_enabled:\n"
+        + "            torch.cuda.synchronize(device)\n"
+        + "            _gsq_scale_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+        + "            _gsq_t0 = _gsq_time.perf_counter()\n",
+        1,
+    )
+    method += (
+        "        if timing_enabled:\n"
+        "            torch.cuda.synchronize(device)\n"
+        "            _gsq_logits_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+        "            print(\n"
+        "                f\"[GSQ_QUANT_BACKWARD_TIMING] shape={tuple(quant_logits.shape)} \"\n"
+        "                f\"rng_soft_ms={_gsq_rng_soft_ms:.2f} \"\n"
+        "                f\"scale_grad_ms={_gsq_scale_grad_ms:.2f} \"\n"
+        "                f\"logits_grad_ms={_gsq_logits_grad_ms:.2f}\",\n"
+        "                flush=True,\n"
+        "            )\n"
+    )
+    return source[:start] + method + source[end:]
+
+def patch_rco_search_deltas(source: str) -> str:
+    replacements = (
+        (
+            "delta = (-W_ref.float()).to(dtype=torch.bfloat16, device=delta_device)",
+            "delta = (-W_ref.float()).to(dtype=torch.float32, device=delta_device)",
+        ),
+        (
+            "delta = (W_bw.float() - W_ref.float()).to(dtype=torch.bfloat16, device=delta_device)",
+            "delta = (W_bw.float() - W_ref.float()).to(dtype=torch.float32, device=delta_device)",
+        ),
+    )
+    for old, new in replacements:
+        source = _replace_once(source, old, new, "RCO FP32 search delta")
+    return source
+
+
+def apply_fp32_runtime(gsq_root: Path) -> None:
+    root = Path(gsq_root)
+    targets = (
+        (root / "main.py", patch_activation_cache),
+        (root / "src" / "config.py", patch_config_defaults),
+        (root / "src" / "models" / "base.py", patch_base_loading),
+        (root / "src" / "models" / "base.py", patch_step_timing_base),
+        (root / "src" / "moe" / "router_cache.py", patch_router_cache),
+        (root / "src" / "trainer.py", patch_step_timing_trainer),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_adapter),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_calculate_mse),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_mse),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_load),
+        (root / "src" / "quantization" / "gumbel_quantizer_int.py", patch_gumbel_backward_timing),
+    )
+    for path, patch in targets:
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        original = path.read_text(encoding="utf-8")
+        updated = patch(original)
+        if updated != original:
+            path.write_text(updated, encoding="utf-8")
+            print(f"Applied {patch.__name__}: {path}")
+        else:
+            print(f"Already applied {patch.__name__}: {path}")

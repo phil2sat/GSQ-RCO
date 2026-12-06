@@ -1,20 +1,20 @@
 model:
   name: "/models/gemma-4-26B-A4B-it-SOMPOA-heresy"
   device: "cuda"
-  dtype: "bfloat16"
+  dtype: "float32"
   dummy: false
 
 data:
   dataset_name: "c4"
   batch_size: 1
-  num_samples: 48
+  num_samples: 512
   val_samples: 8
   max_length: 512
   num_workers: 4
   seed: 0
 
 quantization:
-  gsq_bits: 2
+  gsq_bits: 4
   init_method: "gptq"
   gsq_enabled: true
   start_layer: 0
@@ -24,7 +24,7 @@ quantization:
   scale: [100.0, 500.0]
   groupsize: 64
   strength: 6.0
-  logits_dtype: "bfloat16"
+  logits_dtype: float32
 
 training:
   num_epochs: 1
@@ -41,7 +41,7 @@ training:
 
 gptq:
   nsamples: 48
-  wbits: 2
+  wbits: 4
   sym: true
   trits: false
   percdamp: 0.1

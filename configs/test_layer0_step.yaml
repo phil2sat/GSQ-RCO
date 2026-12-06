@@ -1,0 +1,55 @@
+model:
+  name: "/models/gemma-4-26B-A4B-it-SOMPOA-heresy"
+  device: "cuda"
+  dtype: "float32"
+  dummy: false
+
+data:
+  dataset_name: "c4"
+  batch_size: 1
+  num_samples: 2
+  val_samples: 1
+  max_length: 512
+  num_workers: 4
+  seed: 0
+
+quantization:
+  gsq_bits: 4
+  init_method: "gptq"
+  gsq_enabled: true
+  start_layer: 0
+  self_attn: false
+  std: 0.01
+  temperature: [2.0, 0.05]
+  scale: [100.0, 500.0]
+  groupsize: 64
+  strength: 6.0
+  logits_dtype: float32
+
+training:
+  num_epochs: 1
+  device_microbatch_size: 1
+  lr1: 0.0002
+  lr2: 0.0001
+  weight_decay: 1.0
+  checkpoint_dir: "${GSQ_RUNTIME}/gsq/checkpoints"
+  log_dir: "${GSQ_RUNTIME}/gsq/logs"
+  act_cache_dir: "${GSQ_RUNTIME}/gsq/activation_cache"
+  eval_baseline: false
+  ppl_eval_every_n_layers: 0
+  act_cache_mmap_threshold_gb: 1.0
+
+gptq:
+  nsamples: 48
+  wbits: 4
+  sym: true
+  trits: false
+  percdamp: 0.1
+  blocksize: 128
+  groupsize: 64
+  static_groups: false
+  prunen: 0
+  prunem: 0
+
+wandb:
+  enabled: false

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/runtime.sh"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 GSQ="$ROOT/vendor/GSQ"
 export GSQ_RUNTIME="${GSQ_RUNTIME:-/models/gemma4-gsq-rco}"
@@ -18,7 +19,8 @@ if [[ ! -f "$GSQ/src/models/gemma4_a4b.py" ]]; then
 fi
 
 cd "$GSQ"
-ARGS=(--config "$ROOT/configs/gemma4_26b_a4b.yaml")
+CONFIG="${GSQ_CONFIG:-$ROOT/configs/gemma4_26b_a4b.yaml}"
+ARGS=(--config "$CONFIG")
 if [[ -n "${GSQ_MAX_LAYERS:-}" ]]; then
   ARGS+=(--max-layers "$GSQ_MAX_LAYERS")
 fi

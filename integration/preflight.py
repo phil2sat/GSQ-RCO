@@ -138,15 +138,15 @@ def main() -> int:
         print(f"VRAM: {memory_gib:.2f} GiB")
         print(f"HIP: {torch.version.hip}")
         try:
-            test_input = torch.randn((16, 2816), device="cuda", dtype=torch.bfloat16)
-            test_weight = torch.randn((32, 2816), device="cuda", dtype=torch.bfloat16)
+            test_input = torch.randn((16, 2816), device="cuda", dtype=torch.float32)
+            test_weight = torch.randn((32, 2816), device="cuda", dtype=torch.float32)
             test_output = torch.nn.functional.linear(test_input, test_weight)
             if not torch.isfinite(test_output).all():
-                fail("BF16 linear smoke test produced non-finite values.")
+                fail("FP32 linear smoke test produced non-finite values.")
             del test_input, test_weight, test_output
             torch.cuda.empty_cache()
         except Exception as error:
-            fail(f"BF16 linear smoke test failed: {type(error).__name__}: {error}")
+            fail(f"FP32 linear smoke test failed: {type(error).__name__}: {error}")
 
     print("Preflight: PASS")
     return 0

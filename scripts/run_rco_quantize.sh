@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/runtime.sh"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 SAVE_DIR="${RCO_SAVE_DIR:-/models/gemma4-gsq-rco/rco}"
 LAYER_DIR="$SAVE_DIR/$(basename "$MODEL")/4bit"
@@ -27,7 +28,7 @@ if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
   exit 2
 fi
 
-exec torchrun --standalone --nnodes=1 --nproc_per_node=1 \
+exec python -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=1 \
   "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
   --model_name_or_path "$MODEL" \
   --tokenizer_name "$MODEL" \
@@ -44,7 +45,7 @@ exec torchrun --standalone --nnodes=1 --nproc_per_node=1 \
   --rel_damp 0.01 \
   --block_size 128 \
   --sym --perchannel \
-  --dtype bfloat16 \
+  --dtype float32 \
   --low_cpu_mem_usage \
   --attn_implementation sdpa \
   --cpu_offload_modules \

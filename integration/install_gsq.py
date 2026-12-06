@@ -7,6 +7,11 @@ import argparse
 import shutil
 from pathlib import Path
 
+try:
+    from .fp32_gsq_patch import apply_fp32_runtime
+except ImportError:
+    from fp32_gsq_patch import apply_fp32_runtime
+
 
 def patch_layer_scalar_save(source: str) -> str:
     """Fix upstream's layer-scalar save path without changing other prefixes."""
@@ -60,6 +65,8 @@ def main() -> int:
             raise SystemExit("Could not locate the upstream Gemma 4 model dispatch anchor in main.py.")
         source = source.replace(marker, insertion + "    " + marker, 1)
         main_py.write_text(source, encoding="utf-8")
+
+    apply_fp32_runtime(root)
 
     print(f"Installed GSQ Gemma 4 A4B adapter: {target}")
     return 0
