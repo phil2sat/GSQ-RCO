@@ -385,3 +385,16 @@ Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO databa
 GSQ and RCO are separate upstream algorithms with different checkpoint and calibration formats. This repository provides separate executable pipelines; it does not pretend that an RCO FastOBQ database is a GSQ checkpoint or silently convert one algorithm's quantization parameters into the other's.
 
 The integration code is source-checked against the upstream APIs and includes local preflight checks. A complete 30-layer run on the Radeon Pro WX 9100, a successful GGUF conversion, and the final 13,750 MiB file size have not yet been executed or verified in this environment.
+
+## Storage I/O validation (2026-12-06)
+
+Measured on the GFX900 host using a temporary 512 MiB file on `/server/models`:
+
+- Mount: `//192.168.1.2/daten`, CIFS/SMB 3.1.1.
+- Capacity at validation: 3.6 TB total, 2.7 TB used, 988 GB available.
+- Synchronized write throughput (`dd`, `fdatasync`): 97.1 MB/s.
+- Direct read throughput (`dd`, `iflag=direct`): 114 MB/s.
+- File-size validation passed; the temporary test file was removed successfully.
+- Scratch filesystem `/daten`: 2.7 TB total, 2.5 TB used, 135 GB available (95% used) at validation.
+
+The measured `/server` throughput is close to the 1 Gbit/s network limit and is accepted for the planned RCO expert-artifact workload. The approximately 436.03 GiB expert-artifact footprint fits within the measured 988 GB available capacity. Keep temporary search offload and Hugging Face caches on `/daten` as configured by the pipeline; do not move the base model.
