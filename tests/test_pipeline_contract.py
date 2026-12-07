@@ -40,6 +40,8 @@ class PipelineContractTests(unittest.TestCase):
 
     def test_gsq_launcher_only_runs_gsq_quantization(self) -> None:
         source = self.read("scripts/run_gsq.sh")
+        self.assertIn('export GSQ_MODEL_NAME="$MODEL"', source)
+        self.assertNotIn('export GSQ_MODEL_NAME="$MODEL_NAME"', source)
         self.assertIn('python main.py "${ARGS[@]}"', source)
         self.assertIn('config["training"]["checkpoint_dir"] = checkpoints', source)
         self.assertIn('This launcher runs GSQ only.', source)
