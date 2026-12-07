@@ -95,7 +95,8 @@ class Gemma4SafetensorsStreamTests(unittest.TestCase):
 
 class Gemma4QuantizerPatchTests(unittest.TestCase):
     def test_patch_uses_streaming_loader_and_is_idempotent(self):
-        upstream = """    model = AutoModelForCausalLM.from_pretrained(
+        upstream = """\
+    model = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
         trust_remote_code=True,
         torch_dtype=args.dtype,
@@ -112,11 +113,55 @@ class Gemma4QuantizerPatchTests(unittest.TestCase):
     calibration_data = get_data(
         args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True
     )
+    # Take slice (if running on multiple workers)
+    if dist_utils.is_dist_available_and_initialized():
+        num_seq_per_rank = len(calibration_data) // world_size
+        calibration_data = calibration_data[rank * num_seq_per_rank : (rank + 1) * num_seq_per_rank]
+    calibration_data = [([], {"input_ids": input_ids}) for input_ids in calibration_data]
+    dist.barrier()
+    # Quantizer
+    if args.calibration_bitwidth not in args.bitwidth_options:
+        raise ValueError(f"Calibration bitwidth {args.calibration_bitwidth} is not in bitwidth_options.")
+    args.bitwidth_options = [bits for bits in args.bitwidth_options if bits != args.calibration_bitwidth] + [
+        args.calibration_bitwidth
+    ]
+    args.save_dir = os.path.join(
+        args.save_dir, args.model_name_or_path.split("/")[-1], f"{args.calibration_bitwidth}bit"
+    )
+    quantizer = Quantizer(
+        model,
+        calibration_data,
+        quantizable_modules=args.quantizable_modules,
+        pre_block_modules=args.pre_block_modules,
+        block_modules=args.block_modules,
+        obq_kwargs=dict(
+            rel_damp=args.rel_damp,
+            block_size=args.block_size,
+            perchannel=args.perchannel,
+            group_size=args.group_size,
+            sym=args.sym,
+            act_order=args.act_order,
+        ),
+        save_dir=args.save_dir,
+        device=device,
+        cpu_offload_modules=args.cpu_offload_modules,
+        cpu_offload_activations=args.cpu_offload_activations,
+        verbose=args.verbose,
+    )
+    # Prepare save dir
+    if dist_utils.is_main():
+        os.makedirs(args.save_dir, exist_ok=True)
 """
+
         patched = patch_rco_quantizer_source(upstream)
         self.assertIn("load_gemma4_streamed_model", patched)
         self.assertIn("attn_implementation=args.attn_implementation", patched)
         self.assertIn("text_config.max_position_embeddings", patched)
+        self.assertIn('print("[RCO STREAM]', patched)
+        self.assertIn('log_rco_timing("tokenizer_load"', patched)
+        self.assertIn('log_rco_timing("calibration_data_load"', patched)
+        self.assertIn('log_rco_timing("calibration_data_prepare"', patched)
+        self.assertIn('log_rco_timing("quantizer_init"', patched)
         self.assertNotIn("AutoModelForCausalLM.from_pretrained", patched)
         self.assertEqual(patch_rco_quantizer_source(patched), patched)
 
