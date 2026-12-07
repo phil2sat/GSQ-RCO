@@ -12,6 +12,11 @@ if [[ "$RCO_INPUT_GSQ" != "0" && "$RCO_INPUT_GSQ" != "1" ]]; then
   echo "RCO_INPUT_GSQ must be 0 or 1, got: $RCO_INPUT_GSQ" >&2
   exit 2
 fi
+PREFLIGHT_MODE="rco"
+if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
+  PREFLIGHT_MODE="all"
+fi
+python "$ROOT/integration/preflight.py" --model "$BASE_MODEL" --mode "$PREFLIGHT_MODE"
 
 if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
   SAVE_DIR="${RCO_SAVE_DIR:-}"
@@ -117,8 +122,6 @@ export MASTER_PORT="$RCO_MASTER_PORT"
 export GLOO_SOCKET_IFNAME="lo"
 export NCCL_SOCKET_IFNAME="=lo"
 export NCCL_SOCKET_FAMILY="AF_INET"
-
-python "$ROOT/integration/preflight.py" --model "$BASE_MODEL" --mode rco
 
 if [[ "${FORCE:-0}" == "1" ]]; then
   rm -rf "$LAYER_DIR"
