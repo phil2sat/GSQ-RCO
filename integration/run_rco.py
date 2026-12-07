@@ -8,6 +8,11 @@ import os
 import runpy
 import sys
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 try:
     from .fp32_gsq_patch import patch_rco_search_deltas
 except ImportError:
@@ -122,6 +127,11 @@ def patch_rco_quantizer_source(source: str) -> str:
                 "the full-model loader anchor for Gemma 4 streaming."
             )
         source = source.replace(old_loader, new_loader, 1)
+    source = source.replace(
+        "    print(model)\\n",
+        '    print("[RCO STREAM] Gemma 4 layer-at-a-time checkpoint loader active.")\\n',
+        1,
+    )
 
     old_tokenizer = (
         "    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)\n"
