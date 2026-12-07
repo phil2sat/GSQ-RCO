@@ -9,8 +9,8 @@ MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_NAME="$(basename "$MODEL")"
 GSQ_RUNTIME="${GSQ_RUNTIME:-/server/models/gemma4-gsq-rco}"
 GSQ_CHECKPOINT_DIR="${GSQ_CHECKPOINT_DIR:-$GSQ_RUNTIME/gsq/$MODEL_NAME/checkpoints}"
-RCO_SAVE_DIR="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco-gsq}"
-export MODEL GSQ_RUNTIME GSQ_CHECKPOINT_DIR RCO_SAVE_DIR
+RCO_SAVE_DIR="${RCO_SAVE_DIR:-}"
+export MODEL GSQ_RUNTIME GSQ_CHECKPOINT_DIR
 
 printf '\n[1/4] GSQ decoder-layer-0 run\n'
 GSQ_MAX_LAYERS=1 bash "$ROOT/scripts/run_gsq.sh"
@@ -31,6 +31,8 @@ else
   GSQ_RUN_DIR="$GSQ_CHECKPOINT_DIR/$GSQ_RUN_ID"
 fi
 GSQ_RUN_DIR="$(cd "$GSQ_RUN_DIR" && pwd -P)"
+RCO_SAVE_DIR="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco-gsq/$GSQ_RUN_ID}"
+export RCO_SAVE_DIR
 GSQ_AUDIT_REPORT="$GSQ_RUN_DIR/audit/layer-000.json"
 
 printf '\n[2/4] GSQ layer-0 artifact audit\n'
