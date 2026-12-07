@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import tempfile
@@ -21,6 +22,14 @@ PROJECTIONS = {
     "down_proj": (2816, 704),
 }
 LAYER_PREFIX = "model.language_model.layers"
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _quantization_scheme(group_size: int, bits: int) -> SimpleNamespace:
@@ -228,6 +237,18 @@ def audit_layer(
             + ", ".join(missing_shards)
         )
 
+    source_files = [
+        dense_path,
+        *[
+            run_dir / f"model_language_model_layers_{layer}_experts_{expert_id}.safetensors"
+            for expert_id in range(experts)
+        ],
+    ]
+    source_sha256 = {
+        path.name: _sha256(path)
+        for path in source_files
+    }
+
     expected_expert_modules = experts * len(PROJECTIONS)
     expected_modules = expected_expert_modules + len(PROJECTIONS)
     if len(verified) != expected_modules:
@@ -251,6 +272,7 @@ def audit_layer(
         "run_id": progress.get("run_id") or run_dir.name,
         "run_dir": str(run_dir),
         "packed_weight_bytes": packed_bytes,
+        "source_sha256": source_sha256,
         "verified_modules": verified,
     }
 
