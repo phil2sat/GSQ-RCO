@@ -1667,6 +1667,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "replay_samples": len(getattr(self, "_rtn_replay_records", [])),
             },
             "replay_validation": getattr(self, "_rtn_replay_records", []),
+            "quality_comparison": getattr(self, "_gsq_rco_quality", None),
             "summary": {
                 "fallback_modules": len(records),
                 "fallback_experts": len({
@@ -1723,6 +1724,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
         self._rtn_max_layers = max_layers
         self._rtn_replay_records = []
+        self._gsq_rco_quality = None
         self._ensure_resume_manifest(bitwidth_options, calibration_bitwidth)
         if self._rco_resume_enabled:
             print(
@@ -1878,6 +1880,16 @@ class Gemma4Quantizer(UpstreamQuantizer):
             if stream_loader is not None and block_id > 0:
                 stream_loader.load_decoder_layer(block_id, device)
 
+            quality_references = None
+            if os.environ.get("RCO_GSQ_INPUT", "0") == "1":
+                quality_references = self._capture_gsq_seeded_references(
+                    block,
+                    block_id,
+                    input_args,
+                    metadata,
+                    shared_states,
+                )
+
             if bool(getattr(block, "enable_moe_block", False)):
                 unfuse_gemma4_block(block)
 
@@ -1937,6 +1949,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 input_args,
                 metadata,
                 shared_states,
+                quality_references=quality_references,
             )
             log_rco_timing(
                 f"quantized_block_replay:layer{block_id}",
@@ -1963,6 +1976,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
         for cfg, value in cache_values:
             if value is not None:
                 cfg.use_cache = value
+
+        if os.environ.get("RCO_GSQ_INPUT", "0") == "1" and self._gsq_rco_quality is None:
+            raise RuntimeError(
+                "GSQ-seeded RCO run completed without a layer-0 quality comparison."
+            )
 
         report_wall = time.perf_counter()
         report_cpu = time.process_time()
