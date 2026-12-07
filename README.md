@@ -628,7 +628,7 @@ The tests cover the zero-token RTN fallback, the layer-at-a-time Safetensors loa
 
 ## Important implementation boundary
 
-GSQ and RCO remain separate upstream algorithms with different checkpoint and calibration formats. The default GSQ and RCO pipelines are independent reference runs. The explicit `RCO_INPUT_GSQ=1` path is a sequential experiment: it audits GSQ first, dequantizes the selected GSQ layer into an RCO-compatible Safetensors overlay, then runs RCO FastOBQ on those GSQ-derived weights. The bridge does not treat GSQ packed tensors as RCO candidates or copy GSQ quantization parameters into RCO QParams.
+GSQ and RCO remain separate upstream algorithms with different checkpoint and calibration formats. The default GSQ and RCO pipelines are independent reference runs. The optional sequential experiment is controlled through `GSQ_RCO=1` on the single `scripts/run_gsq.sh` entry point: it audits GSQ first, dequantizes the selected GSQ layer into an RCO-compatible Safetensors overlay, then runs RCO FastOBQ on those GSQ-derived weights and performs both audits plus the quality comparison. The bridge does not treat GSQ packed tensors as RCO candidates or copy GSQ quantization parameters into RCO QParams.
 
 The integration code is source-checked against the upstream APIs and includes local preflight checks. A complete 30-layer run on the Radeon Pro WX 9100, a successful GGUF conversion, and the final 13,750 MiB file size have not yet been executed or verified in this environment.
 
