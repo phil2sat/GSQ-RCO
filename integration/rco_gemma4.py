@@ -1725,7 +1725,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
         quantize_cpu = time.process_time()
         device = self.device or next(self.model.parameters()).device
         self._calibration_bitwidth = int(calibration_bitwidth)
-        self._rtn_bitwidth_options = [int(bits) for bits in bitwidth_options]
+        self._rtn_bitwidth_options = sorted(int(bits) for bits in bitwidth_options)
         self._rtn_fallback_records = []
         self._rtn_started_at = datetime.now(timezone.utc)
         self._rtn_started_clock = time.perf_counter()
