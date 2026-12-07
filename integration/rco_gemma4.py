@@ -1451,6 +1451,10 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "seed_model": "GSQ",
                 "candidate_model": "GSQ->RCO",
                 "samples": int(quality_references["samples"]),
+                "rco_calibration_bitwidth": int(self._calibration_bitwidth),
+                "rco_candidate_bitwidths": [
+                    int(bits) for bits in self._rtn_bitwidth_options
+                ],
                 "evaluation_protocol": (
                     "Decoder-block output reconstruction on the same C4 calibration "
                     "sequences and identical layer inputs; this is not end-to-end perplexity."
@@ -1720,7 +1724,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
         quantize_wall = time.perf_counter()
         quantize_cpu = time.process_time()
         device = self.device or next(self.model.parameters()).device
-        self._calibration_bitwidth = calibration_bitwidth
+        self._calibration_bitwidth = int(calibration_bitwidth)
+        self._rtn_bitwidth_options = [int(bits) for bits in bitwidth_options]
         self._rtn_fallback_records = []
         self._rtn_started_at = datetime.now(timezone.utc)
         self._rtn_started_clock = time.perf_counter()
