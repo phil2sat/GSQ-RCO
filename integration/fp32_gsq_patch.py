@@ -405,7 +405,7 @@ def patch_gemma_adapter(source: str) -> str:
         stream_start = source.find("        def train_layer_streamed(")
         if stream_start < 0:
             raise RuntimeError("Missing patch anchor: streamed expert training function")
-        stream_end = source.find("\\n    def ", stream_start)
+        stream_end = source.find("\n    def ", stream_start)
         if stream_end < 0:
             stream_end = len(source)
         stream_region = source[stream_start:stream_end]
@@ -413,7 +413,7 @@ def patch_gemma_adapter(source: str) -> str:
         if loss_anchor < 0:
             raise RuntimeError("Missing patch anchor: streamed expert loss accumulator")
         loop_pattern = re.compile(
-            r"(?m)^(?P<indent>[ \\t]*)for expert_id in range\\(self\\.num_experts\\):[ \\t]*$"
+            r"(?m)^(?P<indent>[ \t]*)for expert_id in range\(self\.num_experts\):[ \t]*$"
         )
         region_matches = list(loop_pattern.finditer(stream_region, loss_anchor))
         if len(region_matches) != 1:
