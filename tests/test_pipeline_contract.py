@@ -15,15 +15,6 @@ class PipelineContractTests(unittest.TestCase):
     def test_top_level_pipeline_connects_every_weight_stage(self) -> None:
         source = self.read("run.sh")
         stages = (
-            'scripts/run_gsq.sh',
-            'audit.sh',
-            'integration/gsq_rco_bridge.py',
-            'scripts/run_rco_quantize.sh',
-            'scripts/run_rco_search.sh',
-            'scripts/run_rco_build.sh',
-            'scripts/run_gguf_export.sh',
-        )
-        stages = (
             'run_stage "GSQ quantization"',
             'run_stage "GSQ source audit"',
             'run_stage "Full-model GSQ to RCO checkpoint"',
@@ -34,8 +25,7 @@ class PipelineContractTests(unittest.TestCase):
         )
         positions = [source.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('RCO_GSQ_INPUT="${RCO_GSQ_INPUT:-0}"', source)
-        self.assertIn('export RCO_GSQ_INPUT', source)
+        self.assertIn('RCO_GSQ_INPUT=1', source)
         self.assertIn('RCO_INPUT_MODEL=', source)
         self.assertIn('GGUF_MODEL_DIR="$RCO_BUILD_DIR"', source)
         self.assertIn('[[ -s "$GGUF_OUTPUT" ]]', source)
@@ -55,7 +45,8 @@ class PipelineContractTests(unittest.TestCase):
     def test_rco_fastobq_consumes_the_full_gsq_derived_input(self) -> None:
         source = self.read("scripts/run_rco_quantize.sh")
         self.assertIn('MODEL_FOR_RCO="${RCO_INPUT_MODEL:-$BASE_MODEL}"', source)
-        self.assertIn('RCO_GSQ_INPUT=1', source)
+        self.assertIn('RCO_GSQ_INPUT="${RCO_GSQ_INPUT:-0}"', source)
+        self.assertIn('export RCO_GSQ_INPUT', source)
         self.assertIn('gsq-rco-input.json', source)
         self.assertIn('--model_name_or_path "$MODEL_FOR_RCO"', source)
         self.assertIn('RCO_GSQ_RUN_ID', source)
