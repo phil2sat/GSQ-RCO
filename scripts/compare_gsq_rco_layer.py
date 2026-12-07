@@ -59,12 +59,17 @@ def compare(gsq_audit: dict, rco_audit: dict) -> dict:
         raise RuntimeError(
             "GSQ audit, RCO audit, and quality report refer to different decoder layers."
         )
+    if rco_audit.get("input_mode") != "GSQ-seeded":
+        raise RuntimeError("The RCO audit does not identify a GSQ-seeded input checkpoint.")
     gsq_audit_run_id = gsq_audit.get("run_id")
     quality_run_id = quality.get("gsq_run_id")
-    if gsq_audit_run_id and quality_run_id and gsq_audit_run_id != quality_run_id:
-        raise RuntimeError(
-            f"GSQ run ID mismatch: audit={gsq_audit_run_id}, RCO quality={quality_run_id}"
-        )
+    rco_audit_run_id = rco_audit.get("gsq_run_id")
+    for source_run_id in (quality_run_id, rco_audit_run_id):
+        if gsq_audit_run_id and source_run_id and gsq_audit_run_id != source_run_id:
+            raise RuntimeError(
+                f"GSQ run ID mismatch: audit={gsq_audit_run_id}, "
+                f"RCO report={source_run_id}"
+            )
 
     required_metrics = (
         "gsq_vs_fp32",
