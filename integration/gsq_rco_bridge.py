@@ -20,6 +20,18 @@ from safetensors.torch import save_file
 
 PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 LAYER_PREFIX = "model.language_model.layers"
+STATE_SHARDS = (
+    "input_layernorm",
+    "self_attn",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+    "layer_scalar",
+    "router",
+    "pre_feedforward_layernorm_2",
+    "post_feedforward_layernorm_1",
+    "post_feedforward_layernorm_2",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -140,6 +152,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
 
 def _build_overrides(
     gsq_run_dir: Path,
+    base_weight_names: set[str],
     *,
     layer: int,
     experts: int,
@@ -205,6 +218,30 @@ def _build_overrides(
         down_weights,
         dim=0,
     ).contiguous()
+
+    # Restore the remaining layer state exactly as it was saved by GSQ.
+    for shard_stem in STATE_SHARDS:
+        state_path = gsq_run_dir / (
+            f"model_language_model_layers_{layer}_{shard_stem}.safetensors"
+        )
+        state_tensors = _load_safetensors(state_path)
+        restored_count = 0
+        for tensor_name, tensor in state_tensors.items():
+            if tensor_name not in base_weight_names:
+                continue
+            if tensor_name in overrides:
+                raise RuntimeError(f"Duplicate GSQ layer tensor while bridging: {tensor_name}")
+            restored = tensor.detach().to(
+                device="cpu",
+                dtype=torch.float32,
+            ).contiguous()
+            overrides[tensor_name] = restored
+            restored_count += 1
+        if restored_count == 0:
+            raise RuntimeError(
+                f"GSQ state shard has no tensors mapped by the base checkpoint: {state_path.name}"
+            )
+
     return overrides
 
 
@@ -251,6 +288,7 @@ def build_overlay(
     weight_map = dict(source_index["weight_map"])
     overrides = _build_overrides(
         gsq_run_dir,
+        set(weight_map),
         layer=layer,
         experts=experts,
         group_size=group_size,
@@ -274,6 +312,10 @@ def build_overlay(
         + [
             gsq_run_dir / f"model_language_model_layers_{layer}_experts_{expert}.safetensors"
             for expert in range(experts)
+        ]
+        + [
+            gsq_run_dir / f"model_language_model_layers_{layer}_{state_shard}.safetensors"
+            for state_shard in STATE_SHARDS
         ]
     )
     audited_hashes = audit.get("source_sha256")
@@ -360,6 +402,12 @@ def build_overlay(
             with safe_open(str(base_model / shard_name), framework="pt", device="cpu") as handle:
                 for tensor_name in tensor_names:
                     tensor = handle.get_tensor(tensor_name)
+                    replacement = overrides[tensor_name]
+                    if tuple(tensor.shape) != tuple(replacement.shape):
+                        raise RuntimeError(
+                            f"GSQ override shape mismatch for {tensor_name}: "
+                            f"{tuple(replacement.shape)} != {tuple(tensor.shape)}"
+                        )
                     original_sizes += int(tensor.numel() * tensor.element_size())
         replacement_size = sum(
             int(tensor.numel() * tensor.element_size()) for tensor in overrides.values()
