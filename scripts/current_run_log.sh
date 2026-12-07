@@ -14,6 +14,6 @@ fi
 # Print the active shell PID at each nested pipeline stage.
 gsq_rco_log_stage() {
   local stage="${1:-unknown}"
-  printf '[GSQ-RCO] stage=%s pid=%s parent_pid=%s log=%s\n' \
-    "$stage" "${BASHPID:-$$}" "$$" "${GSQ_RCO_CURRENT_RUN_LOG:-/tmp/current_run.log}"
+  printf '[GSQ-RCO] timestamp=%s stage=%s pid=%s parent_pid=%s log=%s\n' \
+    "$(date --iso-8601=seconds)" "$stage" "${BASHPID:-$}" "$" "${GSQ_RCO_CURRENT_RUN_LOG:-/tmp/current_run.log}"
 }
