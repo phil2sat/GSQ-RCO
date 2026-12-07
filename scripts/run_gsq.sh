@@ -41,7 +41,14 @@ if [[ "$GSQ_RCO" == "1" ]]; then
   GSQ_AUDIT=1
   GSQ_AUDIT_LAYER="${GSQ_AUDIT_LAYER:-0}"
   GSQ_MAX_LAYERS="${GSQ_MAX_LAYERS:-1}"
+  GSQ_EXPERTS="${GSQ_EXPERTS:-128}"
+  GSQ_GROUP_SIZE="${GSQ_GROUP_SIZE:-64}"
+  GSQ_BITS="${GSQ_BITS:-4}"
   RCO_MAX_LAYERS="${RCO_MAX_LAYERS:-1}"
+  if [[ "$GSQ_EXPERTS" != "128" || "$GSQ_GROUP_SIZE" != "64" || "$GSQ_BITS" != "4" ]]; then
+    echo "GSQ_RCO=1 currently requires GSQ_EXPERTS=128, GSQ_GROUP_SIZE=64 and GSQ_BITS=4." >&2
+    exit 2
+  fi
   if [[ "$GSQ_AUDIT_LAYER" != "0" || "$GSQ_MAX_LAYERS" != "1" ]]; then
     echo "GSQ_RCO=1 is currently defined for decoder layer 0: GSQ_AUDIT_LAYER=0 and GSQ_MAX_LAYERS=1 are required." >&2
     exit 2
@@ -78,7 +85,7 @@ fi
 
 ARGS=(--config "$CONFIG")
 if [[ -n "${GSQ_MAX_LAYERS:-}" ]]; then
-  if [[ ! "$GSQ_MAX_LAYERS" =~ ^[0-9]+$ ]] || (( GSQ_MAX_LAYERS < 1 )); then
+  if [[ ! "$GSQ_MAX_LAYERS" =~ ^[1-9][0-9]*$ ]]; then
     echo "GSQ_MAX_LAYERS must be a positive integer, got: $GSQ_MAX_LAYERS" >&2
     exit 2
   fi
@@ -127,7 +134,7 @@ GSQ_AUDIT_LAYER="${GSQ_AUDIT_LAYER:-0}"
 GSQ_EXPERTS="${GSQ_EXPERTS:-128}"
 GSQ_GROUP_SIZE="${GSQ_GROUP_SIZE:-64}"
 GSQ_BITS="${GSQ_BITS:-4}"
-if [[ ! "$GSQ_AUDIT_LAYER" =~ ^[0-9]+$ || ! "$GSQ_EXPERTS" =~ ^[1-9][0-9]*$ || ! "$GSQ_GROUP_SIZE" =~ ^[1-9][0-9]*$ || ! "$GSQ_BITS" =~ ^[1-9][0-9]*$ ]]; then
+if [[ ! "$GSQ_AUDIT_LAYER" =~ ^(0|[1-9][0-9]*)$ || ! "$GSQ_EXPERTS" =~ ^[1-9][0-9]*$ || ! "$GSQ_GROUP_SIZE" =~ ^[1-9][0-9]*$ || ! "$GSQ_BITS" =~ ^[1-9][0-9]*$ ]]; then
   echo "GSQ_AUDIT_LAYER, GSQ_EXPERTS, GSQ_GROUP_SIZE and GSQ_BITS must be valid positive integers (layer may be zero)." >&2
   exit 2
 fi
