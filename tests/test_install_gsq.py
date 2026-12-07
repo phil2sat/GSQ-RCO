@@ -239,7 +239,7 @@ class QuantizationTrainer:
         self.assertIn("LiveProgress", patched)
         self.assertIn("Initial validation", patched)
         self.assertIn("Gumbel E", patched)
-        self.assertIn("Validation epoch", patched)
+        self.assertIn("Validation E", patched)
         self.assertIn("min(10, steps_per_epoch", patched)
         self.assertNotIn("report_gumbel_step(step, num_training_steps", patched)
 
