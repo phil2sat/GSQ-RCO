@@ -1,6 +1,11 @@
 import unittest
 
-from integration.install_gsq import patch_layer_scalar_save
+from integration.install_gsq import (
+    patch_gsq_main_progress,
+    patch_gsq_trainer_progress,
+    patch_layer_scalar_save,
+    patch_progress_reporter,
+)
 
 
 class PatchLayerScalarSaveTests(unittest.TestCase):
@@ -9,9 +14,7 @@ class PatchLayerScalarSaveTests(unittest.TestCase):
                 to_save = {}
                 to_save[pfx] = current_layer.layer_scalar
 '''
-
         patched = patch_layer_scalar_save(source)
-
         self.assertIn(
             '                current_layer = self.get_layer_module(self.current_layer_idx)\n',
             patched,
@@ -24,8 +27,172 @@ class PatchLayerScalarSaveTests(unittest.TestCase):
                 to_save = {}
                 to_save[pfx] = current_layer.layer_scalar
 '''
-
         self.assertEqual(patch_layer_scalar_save(source), source)
+
+
+class PatchProgressReporterTests(unittest.TestCase):
+    def test_active_layer_is_not_reported_as_completed(self):
+        source = '''import os
+
+def _fmt_time(seconds):
+    pass
+
+def _pct(current, total):
+    pass
+
+def _eta(elapsed, current, total):
+    pass
+
+def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
+    pass
+
+def report_gptq_calib(j, total, elapsed):
+    pass
+'''
+        patched = patch_progress_reporter(source)
+        active_report = patched.split("def report_gptq_calib", 1)[0]
+        self.assertIn("STATUS: ACTIVE", active_report)
+        self.assertNotIn("100.0%", active_report)
+        self.assertIn("def report_layer_complete", active_report)
+        self.assertIn("Completed layers:", active_report)
+        self.assertIn("class LiveProgress:", patched)
+        self.assertIn("steps/s", patched)
+
+    def test_patch_is_idempotent(self):
+        source = '''import os
+
+def _fmt_time(seconds):
+    pass
+
+def _pct(current, total):
+    pass
+
+def _eta(elapsed, current, total):
+    pass
+
+def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
+    pass
+
+def report_gptq_calib(j, total, elapsed):
+    pass
+'''
+        once = patch_progress_reporter(source)
+        self.assertEqual(patch_progress_reporter(once), once)
+
+
+class PatchGsqMainProgressTests(unittest.TestCase):
+    def test_uses_requested_layer_limit_and_completes_only_after_save(self):
+        source = '''from src.utils.progress_reporter import (
+    report_layer, report_gptq_done, report_throughput, report_pipeline,
+)
+
+def train_all_layers():
+        num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
+        report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
+        report_throughput(
+            layer_idx, num_layers, layer_time, gptq_time, train_time,
+        )
+                    save_progress(config.training.checkpoint_dir, layer_idx,
+                                  run_id=run_id, wandb_run_id=wandb_run_id)
+
+def get_model_wrapper():
+    pass
+'''
+        patched = patch_gsq_main_progress(source)
+        self.assertIn("progress_total_layers = min(num_layers, max_layers)", patched)
+        self.assertIn("report_layer(layer_idx, progress_total_layers", patched)
+        self.assertIn("report_layer_complete(layer_idx, progress_total_layers)", patched)
+        self.assertLess(
+            patched.index("save_progress(config.training.checkpoint_dir"),
+            patched.index("report_layer_complete("),
+        )
+
+    def test_patch_is_idempotent(self):
+        source = '''from src.utils.progress_reporter import (
+    report_layer, report_gptq_done, report_throughput, report_pipeline,
+)
+
+def train_all_layers():
+        num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
+        report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
+        report_throughput(
+            layer_idx, num_layers, layer_time, gptq_time, train_time,
+        )
+                    save_progress(config.training.checkpoint_dir, layer_idx,
+                                  run_id=run_id, wandb_run_id=wandb_run_id)
+
+def get_model_wrapper():
+    pass
+'''
+        once = patch_gsq_main_progress(source)
+        self.assertEqual(patch_gsq_main_progress(once), once)
+
+
+class PatchGsqTrainerProgressTests(unittest.TestCase):
+    def _source(self):
+        return '''import time
+from src.utils.progress_reporter import report_gumbel_epoch, report_gumbel_step, report_pipeline
+
+class QuantizationTrainer:
+    def train_layer(self):
+        step = 0
+        phase_start = time.time()
+        step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)
+        micro = 1
+        for epoch in range(num_epochs):
+            if epoch == 0:
+                val_soft_losses, val_hard_losses = [], []
+                num_batches = 8
+                with torch.no_grad():
+                    for batch_idx in range(num_batches):
+                        start_idx = batch_idx*batch_size
+                        end_idx = min((batch_idx+1)*batch_size,num_samples)
+                        val_soft_loss, val_hard_loss = self.validation_step(
+                            val_all['input'][start_idx:end_idx],
+                            temperature,
+                            scale,
+                            micro
+                        )
+                        val_soft_losses.append(val_soft_loss)
+                        val_hard_losses.append(val_hard_loss)
+
+            epoch_losses = []
+            epoch_start = time.time()
+            for batch in self.get_random_batch_indices(train_all['input'], num_samples, batch_size):
+                loss = self.train_step(batch, temperature, scale, micro)
+                epoch_losses.append(loss)
+                if self.global_rank == 0:
+                    report_gumbel_step(step, num_training_steps, loss,
+                                       interval=step_report_interval)
+                step += 1
+            val_soft_losses, val_hard_losses = [], []
+            num_batches = 8
+            with torch.no_grad():
+                for batch_idx in range(num_batches):
+                    start_idx = batch_idx*batch_size
+                    end_idx = min((batch_idx+1)*batch_size,val_all['input'].shape[0])
+                    val_soft_loss, val_hard_loss = self.validation_step(
+                        val_all['input'][start_idx:end_idx],
+                        temperature,
+                        scale,
+                        micro
+                    )
+                    val_soft_losses.append(val_soft_loss)
+                    val_hard_losses.append(val_hard_loss)
+            avg_train_loss = 1
+'''
+    def test_adds_live_progress_for_all_expensive_loops(self):
+        patched = patch_gsq_trainer_progress(self._source())
+        self.assertIn("LiveProgress", patched)
+        self.assertIn("Initial validation", patched)
+        self.assertIn("Gumbel epoch", patched)
+        self.assertIn("Validation epoch", patched)
+        self.assertIn("min(10, steps_per_epoch", patched)
+        self.assertNotIn("report_gumbel_step(step, num_training_steps", patched)
+
+    def test_patch_is_idempotent(self):
+        once = patch_gsq_trainer_progress(self._source())
+        self.assertEqual(patch_gsq_trainer_progress(once), once)
 
 
 if __name__ == "__main__":
