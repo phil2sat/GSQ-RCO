@@ -256,7 +256,52 @@ def patch_rco_quantizer_source(source: str) -> str:
 
     return source
 
+def _force_ipv4_process_group() -> None:
+    """Force every env:// process-group initialization onto IPv4 loopback."""
+    import torch.distributed as dist
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    original_init_process_group = dist.init_process_group
+
+    def init_process_group(
+        backend=None,
+        init_method=None,
+        timeout=None,
+        world_size=-1,
+        rank=-1,
+        store=None,
+        group_name="",
+    ):
+        if store is None:
+            port = os.environ.get("MASTER_PORT", "29500")
+            if init_method in (None, "env://"):
+                init_method = f"tcp://127.0.0.1:{port}"
+                rank = int(os.environ.get("RANK", "0"))
+                world_size = int(os.environ.get("WORLD_SIZE", "1"))
+            elif init_method.startswith("tcp://localhost:"):
+                init_method = init_method.replace(
+                    "tcp://localhost:", "tcp://127.0.0.1:", 1
+                )
+        return original_init_process_group(
+            backend=backend,
+            init_method=init_method,
+            timeout=timeout,
+            world_size=world_size,
+            rank=rank,
+            store=store,
+            group_name=group_name,
+        )
+
+    dist.init_process_group = init_process_group
+    print(
+        f"[RCO DISTRIBUTED] init_process_group forced to IPv4; "
+        f"MASTER_ADDR={os.environ['MASTER_ADDR']}",
+        flush=True,
+    )
+
+
 def main() -> int:
+    _force_ipv4_process_group()
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--rco-root", type=Path, required=True)
     parser.add_argument("command", choices=("quantize", "search"))
