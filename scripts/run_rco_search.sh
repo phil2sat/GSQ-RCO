@@ -12,6 +12,20 @@ OFFLOAD_DIR="${RCO_SEARCH_OFFLOAD_DIR:-/daten/gemma4-gsq-rco/rco-search-offload}
 export HF_HOME="${HF_HOME:-/daten/huggingface}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
+
+# Pin any single-node distributed initialization to IPv4 loopback.
+RCO_MASTER_PORT="${RCO_MASTER_PORT:-29500}"
+if [[ ! "$RCO_MASTER_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$RCO_MASTER_PORT < 1 || 10#$RCO_MASTER_PORT > 65535 )); then
+  echo "RCO_MASTER_PORT must be an integer between 1 and 65535, got: $RCO_MASTER_PORT" >&2
+  exit 2
+fi
+export MASTER_ADDR="127.0.0.1"
+export MASTER_PORT="$RCO_MASTER_PORT"
+export GLOO_SOCKET_IFNAME="lo"
+export NCCL_SOCKET_IFNAME="=lo"
+export NCCL_SOCKET_FAMILY="AF_INET"
+printf '[RCO DISTRIBUTED] static IPv4 endpoint %s:%s; Gloo=lo; RCCL=lo/AF_INET\n' \
+  "$MASTER_ADDR" "$MASTER_PORT"
 mkdir -p "$OUTPUT_DIR" "$OFFLOAD_DIR"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
