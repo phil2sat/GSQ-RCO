@@ -28,6 +28,11 @@ from quant.model_utils import (
     select_layers,
 )
 
+try:
+    from integration.rco_streaming import log_rco_timing
+except ImportError:
+    from rco_streaming import log_rco_timing
+
 
 class Gemma4SingleExpert(nn.Module):
     """Single Gemma 4 expert represented by three ordinary Linear modules."""
@@ -51,6 +56,7 @@ class Gemma4UnfusedExperts(nn.ModuleList):
     def __init__(self, experts: List[Gemma4SingleExpert], act_fn):
         super().__init__(experts)
         self.num_experts = len(experts)
+        self.calibration_expert_ids = None
         object.__setattr__(self, "act_fn", act_fn)
 
     def forward(
@@ -67,6 +73,11 @@ class Gemma4UnfusedExperts(nn.ModuleList):
 
         for expert_tensor in expert_hits:
             expert_id = int(expert_tensor.item())
+            if (
+                self.calibration_expert_ids is not None
+                and expert_id not in self.calibration_expert_ids
+            ):
+                continue
             top_k_pos, token_ids = torch.where(expert_mask[expert_id])
             expert_input = hidden_states.index_select(0, token_ids)
             expert_output = self[expert_id](expert_input)
@@ -285,6 +296,96 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 copied[key] = value
         return copied
 
+    @staticmethod
+    def _combine_batch_values(values):
+        first = values[0]
+        if first is None:
+            return None
+        if isinstance(first, torch.Tensor):
+            return torch.cat(values, dim=0)
+        if isinstance(first, dict):
+            return {
+                key: Gemma4Quantizer._combine_batch_values([value[key] for value in values])
+                for key in first
+            }
+        if isinstance(first, tuple):
+            return tuple(
+                Gemma4Quantizer._combine_batch_values([value[index] for value in values])
+                for index in range(len(first))
+            )
+        return first
+
+    @staticmethod
+    def _split_batch_value(value, count: int):
+        if value is None:
+            return [None] * count
+        if isinstance(value, torch.Tensor):
+            if value.ndim == 0:
+                return [value] * count
+            return [
+                value[index:index + 1].detach().cpu().clone()
+                for index in range(count)
+            ]
+        if isinstance(value, dict):
+            split_values = {
+                key: Gemma4Quantizer._split_batch_value(item, count)
+                for key, item in value.items()
+            }
+            return [
+                {key: items[index] for key, items in split_values.items()}
+                for index in range(count)
+            ]
+        if isinstance(value, tuple):
+            split_values = [
+                Gemma4Quantizer._split_batch_value(item, count)
+                for item in value
+            ]
+            return [
+                tuple(items[index] for items in split_values)
+                for index in range(count)
+            ]
+        return [value] * count
+
+    def _calibration_batch_size(self) -> int:
+        value = os.environ.get("RCO_CALIBRATION_BATCH_SIZE", "8")
+        try:
+            batch_size = int(value)
+        except ValueError as error:
+            raise ValueError("RCO_CALIBRATION_BATCH_SIZE must be a positive integer.") from error
+        if batch_size < 1:
+            raise ValueError("RCO_CALIBRATION_BATCH_SIZE must be a positive integer.")
+        return batch_size
+
+    def _forward_block_batch(
+        self,
+        block: nn.Module,
+        block_id: int,
+        args_batch: list,
+        metadata_batch: list,
+        shared_batch: list,
+    ):
+        device = self.device or next(block.parameters()).device
+        kwargs_batch = [
+            self._block_kwargs(block_id, metadata, shared)
+            for metadata, shared in zip(metadata_batch, shared_batch)
+        ]
+        batched_kwargs = self._combine_batch_values(kwargs_batch)
+        argument_count = len(args_batch[0])
+        batched_args = tuple(
+            torch.cat([args[index] for args in args_batch], dim=0)
+            for index in range(argument_count)
+        )
+        device_args = to(batched_args, device=device)
+        device_kwargs = to(batched_kwargs, device=device)
+        output = maybe_first_element(block(*device_args, **device_kwargs))
+        updated_states = self._split_batch_value(
+            device_kwargs["shared_kv_states"], len(args_batch)
+        )
+        updated_states = [
+            self._copy_shared_state_to_cpu(state) for state in updated_states
+        ]
+        return output, updated_states
+
     def _run_block_pass(
         self,
         block: nn.Module,
@@ -293,17 +394,186 @@ class Gemma4Quantizer(UpstreamQuantizer):
         metadata: list,
         shared_states: list,
     ) -> None:
-        device = self.device or next(block.parameters()).device
-        for sample_idx, args in enumerate(input_args):
-            layer_kwargs = self._block_kwargs(
-                block_id, metadata[sample_idx], shared_states[sample_idx]
+        batch_size = self._calibration_batch_size()
+        for start in range(0, len(input_args), batch_size):
+            stop = min(start + batch_size, len(input_args))
+            _, updated_states = self._forward_block_batch(
+                block,
+                block_id,
+                input_args[start:stop],
+                metadata[start:stop],
+                shared_states[start:stop],
             )
-            device_kwargs = to(layer_kwargs, device=device)
-            output = block(*to(args, device=device), **device_kwargs)
-            maybe_first_element(output)
-            shared_states[sample_idx] = self._copy_shared_state_to_cpu(
-                device_kwargs["shared_kv_states"]
+            shared_states[start:stop] = updated_states
+
+    def _resolve_expert_group_size(self, block_id: int, expert_count: int) -> int:
+        requested = os.environ.get("RCO_EXPERT_CALIBRATION_GROUP_SIZE", "auto").strip().lower()
+        if requested != "auto":
+            try:
+                group_size = int(requested)
+            except ValueError as error:
+                raise ValueError(
+                    "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer or 'auto'."
+                ) from error
+            if group_size < 1:
+                raise ValueError(
+                    "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer or 'auto'."
+                )
+            return min(group_size, expert_count)
+
+        expert_prefix = f"{self.block_modules}.{block_id}.experts.0."
+        expert_layers = select_layers(
+            self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
+        )
+        if not expert_layers:
+            raise RuntimeError(f"Cannot estimate Hessian memory for {expert_prefix}")
+        hessian_bytes_per_expert = sum(
+            int(layer.weight[0].numel()) ** 2 * 4
+            for layer in expert_layers.values()
+        )
+        device = torch.device(self.device or "cuda:0")
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        reserve_gib = float(os.environ.get("RCO_EXPERT_HESSIAN_RESERVED_GIB", "4"))
+        usable_bytes = max(0, free_bytes - int(reserve_gib * 1024**3))
+        estimated_group = max(1, min(expert_count, usable_bytes // hessian_bytes_per_expert))
+        if estimated_group < expert_count:
+            estimated_group = max(1, (estimated_group // 8) * 8)
+        estimated_gib = estimated_group * hessian_bytes_per_expert / (1024**3)
+        print(
+            f"[RCO] Hessian-aware expert grouping: group_size={estimated_group}, "
+            f"estimated_hessian_gib={estimated_gib:.2f}, "
+            f"free_vram_gib={free_bytes / (1024**3):.2f}, "
+            f"reserved_gib={reserve_gib:.2f}, "
+            f"gpu_total_gib={total_bytes / (1024**3):.2f}",
+            flush=True,
+        )
+        return estimated_group
+
+    def _replay_quantized_block(
+        self,
+        block: nn.Module,
+        block_id: int,
+        input_args: list,
+        metadata: list,
+        shared_states: list,
+    ) -> None:
+        batch_size = self._calibration_batch_size()
+        for start in range(0, len(input_args), batch_size):
+            stop = min(start + batch_size, len(input_args))
+            args_batch = input_args[start:stop]
+            output, updated_states = self._forward_block_batch(
+                block,
+                block_id,
+                args_batch,
+                metadata[start:stop],
+                shared_states[start:stop],
             )
+            if not isinstance(output, torch.Tensor):
+                raise RuntimeError(
+                    f"Decoder layer {block_id} replay did not return a tensor."
+                )
+            expected_shape = (
+                sum(int(args[0].shape[0]) for args in args_batch),
+                *tuple(args_batch[0][0].shape[1:]),
+            )
+            if tuple(output.shape) != expected_shape:
+                raise RuntimeError(
+                    f"Decoder layer {block_id} replay shape mismatch: "
+                    f"expected {expected_shape}, got {tuple(output.shape)}."
+                )
+            if not bool(torch.isfinite(output).all().item()):
+                raise RuntimeError(
+                    f"Decoder layer {block_id} replay produced NaN or Inf values."
+                )
+
+            offset = 0
+            for local_index, sample_idx in enumerate(range(start, stop)):
+                hidden = args_batch[local_index][0]
+                sample_count = int(hidden.shape[0])
+                sample_output = output[offset:offset + sample_count]
+                offset += sample_count
+                self._rtn_replay_records.append({
+                    "decoder_layer": int(block_id),
+                    "sample_index": int(sample_idx),
+                    "shape": [int(value) for value in sample_output.shape],
+                    "dtype": str(sample_output.dtype).replace("torch.", ""),
+                    "finite": True,
+                })
+                if self.cpu_offload_activations:
+                    sample_output = sample_output.cpu()
+                updated = list(input_args[sample_idx])
+                updated[0].data = sample_output
+                input_args[sample_idx] = tuple(updated)
+                shared_states[sample_idx] = updated_states[local_index]
+
+    def _quant_group(
+        self,
+        handles: Dict[str, object],
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+    ) -> None:
+        from quant.quant_utils import QLinear
+        from quant.qparams import save_qparams
+
+        for handle_name, handle in handles.items():
+            quant_wall = time.perf_counter()
+            quant_cpu = time.process_time()
+            if self.verbose:
+                from quant import dist_utils
+                dist_utils.print_on_main(f"Quantizing {handle_name}")
+            qweight_dict, scale_dict, zero_dict, perm = handle.quantize(bitwidth_options)
+            log_rco_timing(
+                f"fastobq:{handle_name}",
+                quant_wall,
+                quant_cpu,
+                device=self.device,
+            )
+
+            write_wall = time.perf_counter()
+            write_cpu = time.process_time()
+            layer_save_dir = os.path.join(self.save_dir, handle_name)
+            os.makedirs(layer_save_dir, exist_ok=True)
+            for bits in bitwidth_options:
+                qlayer = QLinear(
+                    qweight_dict[bits],
+                    scale_dict[bits],
+                    zero_dict[bits],
+                    bias=handle.layer.bias,
+                    perm=perm,
+                    bits=8 if bits > 4 else 4,
+                )
+                dequantized_weight = qlayer.get_weight()
+                torch.save(
+                    dequantized_weight.cpu(),
+                    os.path.join(layer_save_dir, f"{int(bits)}.pth"),
+                )
+                save_qparams(
+                    layer_save_dir,
+                    bits=int(bits),
+                    qweight=qweight_dict[bits],
+                    scales=scale_dict[bits],
+                    zeros=zero_dict[bits],
+                    perm=perm,
+                    handle=handle,
+                )
+                if bits == calibration_bitwidth:
+                    parent_name, child_name = handle_name.rsplit(".", 1)
+                    parent_module = self.model.get_submodule(parent_name)
+                    setattr(parent_module, child_name, qlayer)
+            log_rco_timing(
+                f"artifact_write:{handle_name}",
+                write_wall,
+                write_cpu,
+                device=self.device,
+                details=f"bitwidths={','.join(str(bits) for bits in bitwidth_options)}",
+            )
+
+            # Drop the Hessian without flushing the CUDA caching allocator for
+            # every projection. The allocator reuses this memory for the next one.
+            base_handle = getattr(handle, "_handle", handle)
+            base_handle.W = base_handle.layer.weight
+            base_handle.H = None
+            base_handle.num_samples = 0
 
     def _collect_handles(
         self,
@@ -494,6 +764,10 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 flush=True,
             )
 
+        stream_loader = getattr(self.model, "_rco_stream_loader", None)
+        if stream_loader is None:
+            blocks[0] = blocks[0].to(device)
+
         language_model = self._language_model()
         pre_block_names = list(self.pre_block_modules)
         pre_block_names.append("model.language_model.rotary_emb")
@@ -520,7 +794,6 @@ class Gemma4Quantizer(UpstreamQuantizer):
         if not blocks:
             raise RuntimeError(f"No decoder blocks found at {self.block_modules!r}.")
 
-        blocks[0] = blocks[0].to(device)
         for module in pre_blocks:
             module.to(device)
 
@@ -533,6 +806,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
             if value is not None:
                 cfg.use_cache = False
 
+        capture_wall = time.perf_counter()
+        capture_cpu = time.process_time()
         collector = InputCollector(blocks[0], cpu_offload=self.cpu_offload_activations)
         blocks[0] = collector
         token_batches = []
@@ -552,6 +827,13 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     pass
         finally:
             blocks[0] = collector.module
+        log_rco_timing(
+            "initial_embedding_to_block0_capture",
+            capture_wall,
+            capture_cpu,
+            device=device,
+            details=f"sequences={len(token_batches)}",
+        )
 
         captured_args = collector.input_args
         if len(captured_args) != len(token_batches):
@@ -569,6 +851,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 raise RuntimeError("Gemma 4 input collector captured no hidden_states.")
             input_args.append((captured[0],))
 
+        metadata_wall = time.perf_counter()
+        metadata_cpu = time.process_time()
         metadata = []
         for sample_idx, token_ids in enumerate(token_batches):
             hidden = input_args[sample_idx][0].to(device)
@@ -587,7 +871,21 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "per_layer_inputs": ple.detach().cpu() if ple is not None else None,
             })
 
-        if self.cpu_offload_modules:
+        log_rco_timing(
+            "calibration_metadata",
+            metadata_wall,
+            metadata_cpu,
+            device=device,
+            details=f"sequences={len(metadata)}",
+        )
+
+        if stream_loader is not None:
+            for name, module in zip(pre_block_names, pre_blocks):
+                if name in stream_loader.loaded_modules:
+                    stream_loader.release_module(name)
+                else:
+                    module.to(device="meta")
+        elif self.cpu_offload_modules:
             for module in pre_blocks:
                 module.cpu()
 
@@ -600,6 +898,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 dist_utils.print_on_main(
                     f"Processing Gemma 4 decoder block {block_id + 1}/{len(blocks)}."
                 )
+
+            layer_wall = time.perf_counter()
+            layer_cpu = time.process_time()
+            if stream_loader is not None and block_id > 0:
+                stream_loader.load_decoder_layer(block_id, device)
 
             if bool(getattr(block, "enable_moe_block", False)):
                 unfuse_gemma4_block(block)
@@ -625,17 +928,14 @@ class Gemma4Quantizer(UpstreamQuantizer):
 
             if isinstance(getattr(block, "experts", None), Gemma4UnfusedExperts):
                 expert_count = block.experts.num_experts
-                group_size_value = os.environ.get("RCO_EXPERT_CALIBRATION_GROUP_SIZE", "8")
-                try:
-                    expert_group_size = int(group_size_value)
-                except ValueError as error:
-                    raise ValueError(
-                        "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer."
-                    ) from error
-                if expert_group_size < 1:
-                    raise ValueError(
-                        "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer."
-                    )
+                expert_group_size = self._resolve_expert_group_size(block_id, expert_count)
+                calibration_batch_size = self._calibration_batch_size()
+                print(
+                    f"[RCO] layer={block_id} expert_groups="
+                    f"{(expert_count + expert_group_size - 1) // expert_group_size} "
+                    f"group_size={expert_group_size} calibration_batch_size={calibration_batch_size}",
+                    flush=True,
+                )
 
                 for group_start in range(0, expert_count, expert_group_size):
                     group_ids = range(
@@ -660,6 +960,9 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     expert_calibration_shared_states = [
                         dict(state) for state in shared_states
                     ]
+                    block.experts.calibration_expert_ids = set(group_ids)
+                    group_wall = time.perf_counter()
+                    group_cpu = time.process_time()
                     try:
                         self._run_block_pass(
                             block,
@@ -669,9 +972,19 @@ class Gemma4Quantizer(UpstreamQuantizer):
                             expert_calibration_shared_states,
                         )
                     finally:
+                        block.experts.calibration_expert_ids = None
                         for hook in hooks.values():
                             hook.remove()
+                    log_rco_timing(
+                        f"expert_group_calibration:layer{block_id}:experts{group_start}-{min(group_start + expert_group_size, expert_count) - 1}",
+                        group_wall,
+                        group_cpu,
+                        device=device,
+                        details=f"sequences={len(input_args)} batch_size={calibration_batch_size}",
+                    )
 
+                    quant_group_wall = time.perf_counter()
+                    quant_group_cpu = time.process_time()
                     for expert_id in group_ids:
                         expert_prefix = f"{prefix}experts.{expert_id}."
                         expert_handles = {
@@ -693,6 +1006,12 @@ class Gemma4Quantizer(UpstreamQuantizer):
                         )
                         del expert_handles
 
+                    log_rco_timing(
+                        f"expert_group_quantization:layer{block_id}:experts{group_start}-{min(group_start + expert_group_size, expert_count) - 1}",
+                        quant_group_wall,
+                        quant_group_cpu,
+                        device=device,
+                    )
                     del handles, hooks, group_layers
                     completed_experts = min(group_start + expert_group_size, expert_count)
                     if self.verbose:
@@ -705,54 +1024,35 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     gc.collect()
                     torch.cuda.empty_cache()
 
-            # Replay the fully quantized block once. This advances hidden states
-            # and produces the shared K/V tensors consumed by later Gemma 4 blocks.
-            for sample_idx, args in enumerate(input_args):
-                layer_kwargs = self._block_kwargs(
-                    block_id, metadata[sample_idx], shared_states[sample_idx]
-                )
-                device_kwargs = to(layer_kwargs, device=device)
-                input_hidden_states = args[0] if args else None
-                output = block(*to(args, device=device), **device_kwargs)
-                shared_states[sample_idx] = self._copy_shared_state_to_cpu(
-                    device_kwargs["shared_kv_states"]
-                )
-                output = maybe_first_element(output)
-                if not isinstance(output, torch.Tensor):
-                    raise RuntimeError(
-                        f"Decoder layer {block_id} replay did not return a tensor."
-                    )
-                if input_hidden_states is None or tuple(output.shape) != tuple(input_hidden_states.shape):
-                    expected_shape = (
-                        tuple(input_hidden_states.shape) if input_hidden_states is not None else None
-                    )
-                    raise RuntimeError(
-                        f"Decoder layer {block_id} replay shape mismatch: "
-                        f"expected {expected_shape}, got {tuple(output.shape)}."
-                    )
-                finite_output = bool(torch.isfinite(output).all().item())
-                if not finite_output:
-                    raise RuntimeError(
-                        f"Decoder layer {block_id} replay produced NaN or Inf values."
-                    )
-                self._rtn_replay_records.append({
-                    "decoder_layer": int(block_id),
-                    "sample_index": int(sample_idx),
-                    "shape": [int(value) for value in output.shape],
-                    "dtype": str(output.dtype).replace("torch.", ""),
-                    "finite": True,
-                })
-                if self.cpu_offload_activations:
-                    output = output.cpu()
-                updated = list(args)
-                if updated:
-                    updated[0].data = output
-                    input_args[sample_idx] = tuple(updated)
-                else:
-                    raise ValueError("Gemma 4 decoder block input collector returned no hidden_states.")
+            # Replay the quantized block in calibration microbatches. This keeps
+            # the full sequence workload on the GPU without creating a full-model copy.
+            replay_wall = time.perf_counter()
+            replay_cpu = time.process_time()
+            self._replay_quantized_block(
+                block,
+                block_id,
+                input_args,
+                metadata,
+                shared_states,
+            )
+            log_rco_timing(
+                f"quantized_block_replay:layer{block_id}",
+                replay_wall,
+                replay_cpu,
+                device=device,
+                details=f"replay_samples={len(input_args)} batch_size={self._calibration_batch_size()}",
+            )
 
-            if self.cpu_offload_modules:
+            if stream_loader is not None:
+                stream_loader.release_module(f"{self.block_modules}.{block_id}")
+            elif self.cpu_offload_modules:
                 block.cpu()
+            log_rco_timing(
+                f"decoder_layer_total:layer{block_id}",
+                layer_wall,
+                layer_cpu,
+                device=device,
+            )
             del block
             gc.collect()
             torch.cuda.empty_cache()
@@ -761,4 +1061,12 @@ class Gemma4Quantizer(UpstreamQuantizer):
             if value is not None:
                 cfg.use_cache = value
 
+        report_wall = time.perf_counter()
+        report_cpu = time.process_time()
         self._write_rtn_fallback_report(bitwidth_options, calibration_bitwidth)
+        log_rco_timing(
+            "rtn_report_write",
+            report_wall,
+            report_cpu,
+            device=device,
+        )
