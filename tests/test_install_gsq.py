@@ -98,6 +98,50 @@ def report_gptq_calib(j, total, elapsed):
         self.assertNotIn("_TTY_PROGRESS_WIDTH", patched)
         self.assertNotIn("def __init__(self):", patched)
 
+    def test_progress_line_keeps_columns_fixed_when_values_change(self):
+        import time
+
+        source = '''import os
+_SEP = "─" * 60
+_ENABLED = True
+
+def _fmt_time(seconds):
+    return str(seconds)
+
+def _pct(current, total):
+    return 0.0
+
+def _eta(elapsed, current, total):
+    return None
+
+def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
+    pass
+
+def report_gptq_calib(j, total, elapsed):
+    pass
+'''
+        patched = patch_progress_reporter(source)
+        namespace = {}
+        exec(compile(patched, "<patched-progress-reporter>", "exec"), namespace)
+
+        progress = namespace["LiveProgress"](
+            "L1/1 Gumbel E1/1",
+            total=512,
+            unit="steps",
+            report_interval=10,
+        )
+        progress.started = time.monotonic() - 70
+        first = progress._render(9, "loss=4.42e-03")
+        second = progress._render(10, "loss=5.1e-03")
+
+        self.assertEqual(len(first), progress.terminal_width)
+        self.assertEqual(len(second), progress.terminal_width)
+        self.assertEqual(len(first), len(second))
+        self.assertIn("00009/00512", first)
+        self.assertIn("00010/00512", second)
+        self.assertIn("step/s", first)
+        self.assertEqual(progress.report_step, 10)
+
     def test_patch_is_idempotent(self):
         source = '''import os
 
