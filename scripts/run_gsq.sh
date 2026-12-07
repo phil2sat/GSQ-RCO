@@ -69,10 +69,15 @@ if [[ "$GSQ_RCO" == "1" ]]; then
 fi
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode "$PREFLIGHT_MODE"
 
-if [[ ! -f "$GSQ/src/models/gemma4_a4b.py" || ! -f "$GSQ/main.py" ]]; then
-  echo "Missing GSQ checkout or Gemma 4 adapter. Run: bash bootstrap.sh" >&2
+if [[ ! -f "$GSQ/src/models/gemma4.py" || ! -f "$GSQ/main.py" ]]; then
+  echo "Missing GSQ checkout. Run: bash bootstrap.sh" >&2
   exit 2
 fi
+
+# Apply the Gemma 4 adapter and live progress patches on every run.
+python "$ROOT/integration/install_gsq.py" \
+  --gsq "$GSQ" \
+  --adapter "$ROOT/integration/gsq_gemma4_a4b.py"
 
 CONFIG="${GSQ_CONFIG:-$ROOT/configs/gemma4_26b_a4b.yaml}"
 if [[ "$CONFIG" != /* ]]; then
