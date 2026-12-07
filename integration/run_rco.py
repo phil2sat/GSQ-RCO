@@ -127,6 +127,25 @@ def patch_rco_quantizer_source(source: str) -> str:
                 "the full-model loader anchor for Gemma 4 streaming."
             )
         source = source.replace(old_loader, new_loader, 1)
+
+    # Use a numeric IPv4 endpoint for PyTorch TCPStore; env:// may resolve localhost
+    # through an address-family lookup that attempts an unavailable IPv6 socket.
+    old_dist_init = '        dist.init_process_group(backend="nccl", init_method="env://")\n'
+    new_dist_init = (
+        '        dist.init_process_group(\n'
+        '            backend="nccl",\n'
+        '            init_method=f"tcp://127.0.0.1:{os.environ[\\"MASTER_PORT\\"]}",\n'
+        '            rank=int(os.environ["RANK"]),\n'
+        '            world_size=int(os.environ["WORLD_SIZE"]),\n'
+        '        )\n'
+    )
+    if new_dist_init not in source:
+        if old_dist_init not in source:
+            raise SystemExit(
+                "Unsupported upstream RCO run_quantize.py: could not locate "
+                "the distributed initialization anchor for IPv4 TCPStore."
+            )
+        source = source.replace(old_dist_init, new_dist_init, 1)
     source = source.replace(
         "    print(model)\n",
         '    print("[RCO STREAM] Gemma 4 layer-at-a-time checkpoint loader active.")\n',
