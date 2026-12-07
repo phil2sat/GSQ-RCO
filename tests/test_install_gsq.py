@@ -58,7 +58,7 @@ def report_gptq_calib(j, total, elapsed):
         self.assertIn("def report_layer_complete", active_report)
         self.assertIn("Completed layers:", active_report)
         self.assertIn("class LiveProgress:", patched)
-        self.assertIn("steps/s", patched)
+        self.assertIn("{self.unit}/s", patched)
         self.assertIn("import sys", patched)
         self.assertIn("import threading", patched)
         self.assertIn("_OUTPUT_LOCK = threading.Lock()", patched)
