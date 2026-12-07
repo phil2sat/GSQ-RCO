@@ -1,4 +1,6 @@
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 
 from integration.install_gsq import (
     patch_gsq_main_progress,
@@ -31,6 +33,37 @@ class PatchLayerScalarSaveTests(unittest.TestCase):
 
 
 class PatchProgressReporterTests(unittest.TestCase):
+    def test_live_progress_does_not_emit_empty_starting_status(self):
+        source = '''import os
+_SEP = "─" * 60
+_ENABLED = True
+
+def _fmt_time(seconds):
+    return str(seconds)
+
+def _pct(current, total):
+    return 0.0
+
+def _eta(elapsed, current, total):
+    return None
+
+def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
+    pass
+
+def report_gptq_calib(j, total, elapsed):
+    pass
+'''
+        namespace = {}
+        exec(compile(patch_progress_reporter(source), "<progress>", "exec"), namespace)
+        output = StringIO()
+        with redirect_stdout(output):
+            progress = namespace["LiveProgress"]("Expert training", 10).start()
+            self.assertEqual(output.getvalue(), "")
+            progress.update(1, detail="useful")
+            progress.finish()
+        self.assertNotIn("starting", output.getvalue().lower())
+        self.assertIn("useful", output.getvalue())
+
     def test_active_layer_is_not_reported_as_completed(self):
         source = '''import os
 _SEP = "─" * 60
@@ -277,15 +310,21 @@ class QuantizationTrainer:
                     val_soft_losses.append(val_soft_loss)
                     val_hard_losses.append(val_hard_loss)
             avg_train_loss = 1
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
 '''
     def test_adds_live_progress_for_all_expensive_loops(self):
         patched = patch_gsq_trainer_progress(self._source())
         self.assertIn("LiveProgress", patched)
-        self.assertIn("Initial validation", patched)
+        self.assertNotIn("Initial validation", patched)
+        self.assertNotIn("if epoch == 0:", patched)
         self.assertIn("Gumbel E", patched)
         self.assertIn("Validation E", patched)
-        self.assertIn("min(10, steps_per_epoch", patched)
+        self.assertIn("steps_per_epoch // max(1, self.config.logging.step_report_divisor)", patched)
+        self.assertNotIn("min(10, steps_per_epoch", patched)
         self.assertNotIn("report_gumbel_step(step, num_training_steps", patched)
+        self.assertNotIn("torch.cuda.empty_cache()", patched)
+        self.assertIn("torch.cuda.synchronize(self.device)", patched)
 
     def test_patch_is_idempotent(self):
         once = patch_gsq_trainer_progress(self._source())

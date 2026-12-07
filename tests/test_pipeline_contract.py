@@ -49,6 +49,28 @@ class PipelineContractTests(unittest.TestCase):
         self.assertNotIn('run_rco_quantize.sh', source)
         self.assertNotIn('GSQ_RCO=', source)
 
+    def test_gsq_eta_uses_actual_gemma_layer_and_expert_structure(self) -> None:
+        adapter = self.read("integration/gsq_gemma4_a4b.py")
+        estimator = self.read("integration/gsq_eta.py")
+        installer = self.read("integration/install_gsq.py")
+        self.assertIn("enable_moe_block", adapter)
+        self.assertIn("GSQArchitectureETA", adapter)
+        self.assertIn("expert_work_units", adapter)
+        self.assertIn("record_expert", adapter)
+        self.assertIn("[GSQ MODEL ETA]", adapter)
+        self.assertIn("remaining_expert_units", estimator)
+        self.assertIn("gsq_eta_begin_layer", installer)
+        self.assertIn("gsq_eta_finish_layer", installer)
+        self.assertIn('with_name("gsq_eta.py")', installer)
+        expert_initializer = adapter[
+            adapter.index("def _initialize_one_expert_gptq"):
+            adapter.index("def get_layer_initialization")
+        ]
+        self.assertNotIn("torch.cuda.empty_cache()", expert_initializer)
+        self.assertIn("cleanup_due = (expert_id + 1) % 8 == 0", adapter)
+        self.assertIn("group cleanup=", adapter)
+        self.assertIn("torch.cuda.empty_cache()", adapter)
+
     def test_rco_fastobq_consumes_the_full_gsq_derived_input(self) -> None:
         source = self.read("scripts/run_rco_quantize.sh")
         self.assertIn('MODEL_FOR_RCO="${RCO_INPUT_MODEL:-$BASE_MODEL}"', source)

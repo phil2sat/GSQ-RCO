@@ -25,6 +25,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_install_gsq.py'
       - name: Validate GSQ dtype runtime selection
         run: python -m unittest discover -s tests -p 'test_gsq_dtype.py'
+      - name: Validate architecture-weighted GSQ ETA
+        run: python -m unittest discover -s tests -p 'test_gsq_architecture_eta.py' -v
       - name: Validate end-to-end GSQ/RCO pipeline contract
         run: python -m unittest discover -s tests -p 'test_pipeline_contract.py' -v
       - name: Validate RCO distributed network binding

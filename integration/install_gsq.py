@@ -79,7 +79,8 @@ class LiveProgress:
         self.total = max(1, int(total))
         self.unit = unit
         self.report_step = max(1, int(report_interval))
-        self.started = time.monotonic()
+        self.started = None
+        self.has_update = False
         self.completed = 0
         self.current = "starting"
         self.last_reported = 0
@@ -127,7 +128,6 @@ class LiveProgress:
         atexit.register(self._cleanup)
         with _OUTPUT_LOCK:
             _ACTIVE_PROGRESS = self
-        self._emit()
         if self.interactive:
             self.thread.start()
         return self
@@ -136,6 +136,9 @@ class LiveProgress:
         should_report = False
         with self.lock:
             self.completed = min(self.total, max(0, int(completed)))
+            if self.completed > 0 and not self.has_update:
+                self.started = time.monotonic()
+                self.has_update = True
             if detail:
                 self.current = str(detail)
             if (
@@ -170,7 +173,7 @@ class LiveProgress:
         bar_width = max(1, min(bar_max_width, width - fixed_width))
         detail_width = max(0, width - fixed_width - bar_width)
 
-        elapsed_seconds = max(time.monotonic() - self.started, 0.001)
+        elapsed_seconds = max(time.monotonic() - (self.started or time.monotonic()), 0.001)
         rate = completed / elapsed_seconds
         remaining = (
             (self.total - completed) / rate
@@ -217,6 +220,8 @@ class LiveProgress:
         with self.lock:
             completed = self.completed
             current = self.current
+        if not self.has_update:
+            return
         line = self._render(completed, current)
 
         with self.output_lock:
@@ -230,7 +235,8 @@ class LiveProgress:
 
     def _heartbeat(self):
         while not self.stop_event.wait(1.0):
-            self._emit()
+            if self.has_update:
+                self._emit()
 
     def finish(self, status="DONE"):
         global _ACTIVE_PROGRESS
@@ -255,7 +261,7 @@ class LiveProgress:
         self.stop_event.set()
         if self.thread.is_alive() and threading.current_thread() is not self.thread:
             self.thread.join()
-        if self.interactive and not self.finished:
+        if self.interactive and self.has_update and not self.finished:
             with self.output_lock:
                 self.stream.write("\\r\\x1b[2K\\n")
                 self.stream.flush()
@@ -339,6 +345,36 @@ def report_layer_complete(layer_idx, num_layers):
         if marker not in source:
             raise SystemExit("Could not locate the report_layer() insertion point.")
         source = source.replace(marker, close_helper + "def report_layer(", 1)
+    throughput_old = '''        remaining = num_layers - (layer_idx + 1)
+        est_remaining = avg_layer_time * remaining
+        parts.append(f"    avg sec/layer: {avg_layer_time:.1f}s  "
+                     f"est. remaining: {_fmt_time(est_remaining)}")'''
+    throughput_new = '''        parts.append(f"    avg sec/layer: {avg_layer_time:.1f}s")'''
+    if throughput_old in source:
+        source = source.replace(throughput_old, throughput_new, 1)
+
+    layer_eta_old = '''    eta = _eta(elapsed_total, layer_idx + 1, num_layers)
+'''
+    if layer_eta_old in source:
+        source = source.replace(layer_eta_old, "", 1)
+    layer_eta_line_old = '''        f"  Elapsed: {_fmt_time(elapsed_total)}  ETA: {_fmt_time(eta)}",'''
+    if layer_eta_line_old in source:
+        source = source.replace(
+            layer_eta_line_old,
+            '''        f"  Elapsed: {_fmt_time(elapsed_total)}",''',
+            1,
+        )
+
+    throughput_old = '''    if avg_layer_time is not None:
+        remaining = num_layers - (layer_idx + 1)
+        est_remaining = avg_layer_time * remaining
+        parts.append(f"    avg sec/layer: {avg_layer_time:.1f}s  "
+                     f"est. remaining: {_fmt_time(est_remaining)}")'''
+    throughput_new = '''    if avg_layer_time is not None:
+        parts.append(f"    avg sec/layer: {avg_layer_time:.1f}s")'''
+    if throughput_old in source:
+        source = source.replace(throughput_old, throughput_new, 1)
+
     return source
 
 
@@ -355,6 +391,13 @@ def patch_gsq_main_progress(source: str) -> str:
         if old_import not in source:
             raise SystemExit("Could not locate the upstream progress_reporter import block.")
         source = source.replace(old_import, new_import, 1)
+
+    layer_start_marker = "                layer_start = time.time()\n                elapsed_total = layer_start - run_start"
+    layer_start_replacement = layer_start_marker + "\n                if hasattr(model, 'gsq_eta_begin_layer'):\n                    model.gsq_eta_begin_layer(layer_idx)"
+    if layer_start_replacement not in source:
+        if layer_start_marker not in source:
+            raise SystemExit("Could not locate the upstream layer timing start.")
+        source = source.replace(layer_start_marker, layer_start_replacement, 1)
 
     old_count = "        num_layers = model.num_layers if hasattr(model, 'num_layers') else 0"
     new_count = old_count + "\n        progress_total_layers = min(num_layers, max_layers) if max_layers is not None else num_layers"
@@ -401,6 +444,8 @@ def patch_gsq_main_progress(source: str) -> str:
 
             if needs_training and not is_already_done and GLOBAL_RANK == 0:
                 report_layer_complete(layer_idx, progress_total_layers)
+                if hasattr(model, "gsq_eta_finish_layer"):
+                    model.gsq_eta_finish_layer(layer_idx)
 
             if max_layers is not None and count >= max_layers:'''
     if completed_offload_block not in source:
@@ -434,66 +479,20 @@ def patch_gsq_trainer_progress(source: str) -> str:
         source = source.replace(old_import, new_import, 1)
 
     old_interval = "        step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)"
-    new_interval = """        step_report_interval = max(
-            1,
-            min(10, steps_per_epoch // max(1, self.config.logging.step_report_divisor)),
-        )"""
+    new_interval = "        step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))"
     if new_interval not in source:
         if old_interval not in source:
             raise SystemExit("Could not locate the upstream Gumbel step-report interval.")
         source = source.replace(old_interval, new_interval, 1)
 
     initial_pattern = re.compile(
-        r"(?ms)^                num_batches = .*?"
+        r"(?ms)^            if epoch == 0:\n.*?"
         r"(?=^            epoch_losses = \[\])"
     )
-    if "Layer {layer_name} | Initial validation" not in source:
-        initial_match = initial_pattern.search(source)
-        if initial_match is None:
-            raise SystemExit("Could not locate the upstream initial validation loop.")
-        initial_validation = '''                num_batches = (val_all['input'].shape[0] + batch_size - 1) // batch_size
-                validation_progress = (
-                    LiveProgress(
-                        f"{layer_progress_label} Initial validation",
-                        num_batches,
-                        unit="batches",
-                        report_interval=1,
-                    ).start()
-                    if self.global_rank == 0
-                    else None
-                )
-                try:
-                    with torch.no_grad():
-                        for batch_idx in range(num_batches):
-                            start_idx = batch_idx * batch_size
-                            end_idx = min(
-                                (batch_idx + 1) * batch_size,
-                                val_all['input'].shape[0],
-                            )
-                            val_soft_loss, val_hard_loss = self.validation_step(
-                                val_all['input'][start_idx:end_idx],
-                                temperature,
-                                scale,
-                                micro,
-                            )
-                            val_soft_losses.append(val_soft_loss)
-                            val_hard_losses.append(val_hard_loss)
-                            if validation_progress is not None:
-                                validation_progress.update(
-                                    batch_idx + 1,
-                                    detail="validation batch complete",
-                                )
-                finally:
-                    if validation_progress is not None:
-                        validation_progress.close()
-
-
-'''
-        source = (
-            source[:initial_match.start()]
-            + initial_validation
-            + source[initial_match.end():]
-        )
+    if "            if epoch == 0:" in source:
+        source, count = initial_pattern.subn("", source, count=1)
+        if count != 1:
+            raise SystemExit("Could not remove the redundant initial validation loop.")
 
     training_start_marker = "            epoch_losses = []\n            epoch_start = time.time()"
     training_start_replacement = """            epoch_losses = []
@@ -584,6 +583,13 @@ def patch_gsq_trainer_progress(source: str) -> str:
             + final_validation
             + source[final_match.end():]
         )
+    epoch_cache_flush = "            torch.cuda.synchronize(self.device)\n            torch.cuda.empty_cache()"
+    if epoch_cache_flush in source:
+        source = source.replace(
+            epoch_cache_flush,
+            "            torch.cuda.synchronize(self.device)",
+            1,
+        )
     return source
 
 
@@ -601,6 +607,11 @@ def main() -> int:
     target = root / "src" / "models" / "gemma4_a4b.py"
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(args.adapter, target)
+
+    eta_source = args.adapter.resolve().with_name("gsq_eta.py")
+    if not eta_source.is_file():
+        raise SystemExit(f"Missing GSQ architecture ETA module: {eta_source}")
+    shutil.copy2(eta_source, root / "src" / "utils" / "gsq_eta.py")
 
     gemma4_py = root / "src" / "models" / "gemma4.py"
     gemma4_source = gemma4_py.read_text(encoding="utf-8")

@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import os
 import re
+import time
 from typing import Dict, Optional
 
 import torch
@@ -21,6 +22,7 @@ from src.models.gemma4 import Gemma4Wrapper
 from src.prior.gptq import GPTQ, rtn_quantize
 from src.prior.quant import Quantizer
 from src.utils.progress_reporter import report_gptq_calib, report_gptq_linear
+from src.utils.gsq_eta import GSQArchitectureETA
 
 
 class Gemma4A4BWrapper(Gemma4Wrapper):
@@ -46,6 +48,31 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self._gpt_shared_state_queue = None
         self._gpt_shared_state_cursor = 0
         self._expert_calibration_cache = None
+        hidden_size = int(getattr(cfg, "hidden_size", 0) or 0)
+        expert_intermediate_size = int(self.fused_expert_intermediate_size or 0)
+        expert_work_units = max(1, 3 * hidden_size * max(1, expert_intermediate_size))
+        layer_profiles = []
+        for layer_index, decoder_layer in enumerate(self.model.model.layers):
+            is_moe_layer = bool(getattr(decoder_layer, "enable_moe_block", False))
+            layer_profiles.append({
+                "index": layer_index,
+                "kind": "moe" if is_moe_layer else "dense",
+                "experts": self.num_experts if is_moe_layer else 0,
+                "expert_work_units": expert_work_units,
+                "has_dense_branch": getattr(decoder_layer, "mlp", None) is not None,
+            })
+        self._gsq_eta = GSQArchitectureETA(layer_profiles)
+        if self.rank == 0:
+            print(
+                "[GSQ ETA] Architecture: "
+                f"{self._gsq_eta.total_layers} decoder layers, "
+                f"{self._gsq_eta.total_moe_layers} MoE layers, "
+                f"{self.num_experts} experts per MoE layer, "
+                f"{self._gsq_eta.total_experts} expert jobs; "
+                f"expert projections={hidden_size}x{self.fused_expert_intermediate_size} "
+                "(gate/up/down).",
+                flush=True,
+            )
         if getattr(cfg, "hidden_size_per_layer_input", 0):
             raise NotImplementedError(
                 "This GSQ adapter requires hidden_size_per_layer_input=0. "
@@ -59,6 +86,40 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
 
     def get_layer_module(self, idx):
         return self.model.model.layers[idx]
+
+    @staticmethod
+    def _format_eta_seconds(seconds):
+        value = max(0, int(seconds))
+        hours, remainder = divmod(value, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def gsq_eta_begin_layer(self, layer_index):
+        self._gsq_eta.begin_layer(layer_index)
+
+    def _report_gsq_architecture_eta(self, layer_index):
+        estimate = self._gsq_eta.estimate(layer_index)
+        if estimate is None or self.rank != 0:
+            return
+        completed = estimate["completed_experts"]
+        total = estimate["total_experts"]
+        percentage = 100.0 * completed / max(1, total)
+        confidence = "provisional" if estimate["provisional"] else "architecture-weighted"
+        remaining = self._format_eta_seconds(estimate["remaining_seconds"])
+        average = estimate["average_expert_seconds"]
+        print(
+            "[GSQ MODEL ETA] "
+            f"experts={completed}/{total} ({percentage:.2f}%) | "
+            f"layers={estimate['total_layers']} "
+            f"(MoE={estimate['total_moe_layers']}) | "
+            f"avg_expert={average:.2f}s | remaining~{remaining} | "
+            f"estimate={confidence}",
+            flush=True,
+        )
+
+    def gsq_eta_finish_layer(self, layer_index):
+        self._gsq_eta.finish_layer(layer_index)
+        self._report_gsq_architecture_eta(layer_index)
 
     def _layer_prefixes(self, layer_name):
         layer_idx = int(layer_name.split(".")[-1])
@@ -545,8 +606,6 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             handle.free()
 
         del handles, linears
-        gc.collect()
-        torch.cuda.empty_cache()
         return sum(gptq_losses) / len(gptq_losses) if gptq_losses else None
 
     def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):
@@ -556,16 +615,32 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             )
 
         layer = self.get_layer_module(self.current_layer_idx)
+        layer_index = self.current_layer_idx
+        setup_started = time.monotonic()
         if not bool(getattr(layer, "enable_moe_block", False)):
             self._gpt_shared_state_queue = gpt_all.get("_shared_kv_states", [])
             self._gpt_shared_state_cursor = 0
             try:
-                return super().get_layer_initialization(
+                result = super().get_layer_initialization(
                     trainer, gpt_all, config, logging, is_attn=False
                 )
             finally:
                 self._gpt_shared_state_queue = None
                 self._gpt_shared_state_cursor = 0
+            self._gsq_eta.record_setup(layer_index, time.monotonic() - setup_started)
+            original_dense_train = trainer.train_layer
+
+            def train_dense_measured(*args, **kwargs):
+                train_started = time.monotonic()
+                try:
+                    return original_dense_train(*args, **kwargs)
+                finally:
+                    self._gsq_eta.record_dense_train(
+                        layer_index, time.monotonic() - train_started
+                    )
+
+            trainer.train_layer = train_dense_measured
+            return result
 
         if not config.quantization.gsq_enabled:
             raise NotImplementedError(
@@ -588,6 +663,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             self._gpt_shared_state_cursor = 0
 
         calibration_cache = self._collect_expert_calibration(gpt_all)
+        self._gsq_eta.record_setup(layer_index, time.monotonic() - setup_started)
         original_train_layer = trainer.train_layer
         trainer_class = trainer.__class__
 
@@ -603,6 +679,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             num_layers=None,
         ):
             if dense_training_required:
+                dense_train_started = time.monotonic()
                 original_train_layer(
                     layer_name,
                     train_all,
@@ -611,10 +688,24 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                     layer_idx=layer_idx,
                     num_layers=num_layers,
                 )
+                self._gsq_eta.record_dense_train(
+                    layer_idx, time.monotonic() - dense_train_started
+                )
 
             expert_gptq_losses = []
+            expert_gptq_durations = []
+            expert_train_durations = []
             for expert_id in range(self.num_experts):
+                if self.rank == 0 and (expert_id == 0 or (expert_id + 1) % 8 == 0):
+                    print(
+                        f"[GSQ] Layer {layer_idx + 1}/{num_layers} | "
+                        f"Expert {expert_id + 1}/{self.num_experts} | "
+                        "phase=GPTQ/Hessian initialization",
+                        flush=True,
+                    )
+                expert_started = time.monotonic()
                 expert_trainer = trainer_class(self, config, self.dtype)
+                expert_gptq_started = time.monotonic()
                 expert_trainer_loss = self._initialize_one_expert_gptq(
                     expert_trainer,
                     config,
@@ -622,8 +713,12 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                     expert_id,
                     calibration_cache,
                 )
+                expert_gptq_seconds = time.monotonic() - expert_gptq_started
+                expert_gptq_durations.append(expert_gptq_seconds)
                 if expert_trainer_loss is not None:
                     expert_gptq_losses.append(expert_trainer_loss)
+
+                expert_train_started = time.monotonic()
                 expert_trainer.train_layer(
                     layer_name,
                     train_all,
@@ -632,14 +727,40 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                     layer_idx=layer_idx,
                     num_layers=num_layers,
                 )
+                expert_train_seconds = time.monotonic() - expert_train_started
+                expert_train_durations.append(expert_train_seconds)
                 del expert_trainer
-                if self.rank == 0 and (expert_id + 1) % 8 == 0:
+
+                cleanup_seconds = 0.0
+                cleanup_due = (expert_id + 1) % 8 == 0 or expert_id + 1 == self.num_experts
+                if cleanup_due:
+                    cleanup_started = time.monotonic()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    cleanup_seconds = time.monotonic() - cleanup_started
+
+                self._gsq_eta.record_expert(
+                    layer_idx,
+                    expert_id,
+                    time.monotonic() - expert_started,
+                )
+                if self.rank == 0 and (
+                    expert_id == 0
+                    or (expert_id + 1) % 8 == 0
+                    or expert_id + 1 == self.num_experts
+                ):
+                    window_count = len(expert_gptq_durations)
+                    average_gptq = sum(expert_gptq_durations) / window_count
+                    average_train = sum(expert_train_durations) / window_count
                     print(
-                        f"  GSQ streamed expert training: {expert_id + 1}/{self.num_experts}",
+                        f"[GSQ] Layer {layer_idx + 1}/{num_layers} | "
+                        f"Experts processed={expert_id + 1}/{self.num_experts} | "
+                        f"avg GPTQ/Hessian={average_gptq:.2f}s | "
+                        f"avg Gumbel={average_train:.2f}s | "
+                        f"group cleanup={cleanup_seconds:.2f}s",
                         flush=True,
                     )
-                gc.collect()
-                torch.cuda.empty_cache()
+                    self._report_gsq_architecture_eta(layer_idx)
 
             losses = []
             if dense_gptq_loss is not None:
