@@ -251,12 +251,17 @@ def patch_gsq_main_progress(source: str) -> str:
         "report_layer(layer_idx, num_layers,",
         "report_layer(layer_idx, progress_total_layers,",
     )
-    old_throughput = "                        layer_idx, num_layers, layer_time, gptq_time, train_time,"
-    new_throughput = "                        layer_idx, progress_total_layers, layer_time, gptq_time, train_time,"
-    if new_throughput not in source:
-        if old_throughput not in source:
+    throughput_pattern = re.compile(
+        r"(?m)^(\\s*)layer_idx, num_layers, layer_time, gptq_time, train_time,"
+    )
+    if "layer_idx, progress_total_layers, layer_time, gptq_time, train_time," not in source:
+        source, count = throughput_pattern.subn(
+            r"\\1layer_idx, progress_total_layers, layer_time, gptq_time, train_time,",
+            source,
+            count=1,
+        )
+        if count != 1:
             raise SystemExit("Could not locate the upstream throughput report call.")
-        source = source.replace(old_throughput, new_throughput, 1)
 
     # A layer is complete only after activation refresh and model offload have finished.
     save_block = '''                    save_progress(config.training.checkpoint_dir, layer_idx,
