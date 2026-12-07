@@ -503,7 +503,7 @@ The default per-run output layout is:
     └── gsq-rco-quality.json
 ```
 
-The overlay reuses the original checkpoint shards through symlinks and overrides only the audited layer-0 dense MLP and fused expert tensors. Its manifest records the GSQ run, audit report, model metadata, source hashes, and overridden tensor names. An existing overlay is reused only when its manifest matches exactly.
+The overlay reuses the original checkpoint shards through symlinks and overrides the audited layer-0 dense MLP, fused expert weights, and remaining layer-state tensors saved by GSQ. The bridge checks every replacement shape against the original checkpoint. The audit hashes all consumed GSQ shards, and the bridge rejects any source shard that changed after the audit. Its manifest records the GSQ run, audit report, model metadata, source hashes, and overridden tensor names. An existing overlay is reused only when its manifest matches exactly.
 
 The RCO stage writes 3/4/5/8-bit candidates and QParams, with the 4-bit candidate restored for the measured decoder-layer replay. The quality report compares three layer-output paths on identical C4 calibration inputs and identical layer inputs: original FP32 versus GSQ, GSQ/RCO versus GSQ, and GSQ/RCO versus original FP32. It records the RCO calibration bitwidth and candidate bitwidths, plus MSE, RMSE, relative L2 error, cosine similarity, maximum absolute error, and relative-L2 improvement. Lower relative L2 versus FP32 is better. This is a layer-0 reconstruction comparison, not a held-out perplexity benchmark or a full-model quality result. A lower error is evidence about this layer and calibration set only; it does not guarantee better end-to-end model quality.
 
