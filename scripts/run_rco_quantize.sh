@@ -67,7 +67,7 @@ python "$ROOT/integration/install_rco.py" \
   --rco "$ROOT/vendor/RCO" \
   --adapter "$ROOT/integration/rco_gemma4.py"
 
-# This job uses exactly one worker. Launch it directly to avoid torchrun's
+# This job uses exactly one worker. Launch it directly to avoid the launcher-managed
 # independent rendezvous TCPStore, which can resolve localhost before the
 # worker-side IPv4 process-group patch is active.
 export RANK=0
