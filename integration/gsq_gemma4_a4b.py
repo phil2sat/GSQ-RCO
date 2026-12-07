@@ -22,7 +22,7 @@ from src.models.gemma4 import Gemma4Wrapper
 from src.prior.gptq import GPTQ, rtn_quantize
 from src.prior.quant import Quantizer
 from src.utils.progress_reporter import report_gptq_calib, report_gptq_linear
-from src.utils.gsq_eta import GSQArchitectureETA
+from src.utils.gsq_eta import GSQArchitectureETA, format_model_eta
 
 
 class Gemma4A4BWrapper(Gemma4Wrapper):
@@ -64,13 +64,14 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self._gsq_eta = GSQArchitectureETA(layer_profiles)
         if self.rank == 0:
             print(
-                "[GSQ ETA] Architecture: "
-                f"{self._gsq_eta.total_layers} decoder layers, "
-                f"{self._gsq_eta.total_moe_layers} MoE layers, "
-                f"{self.num_experts} experts per MoE layer, "
-                f"{self._gsq_eta.total_experts} expert jobs; "
+                "[GSQ MODEL-WIDE ETA] scope=all-decoder-layers | "
+                f"decoder_layers=0/{self._gsq_eta.total_layers} completed "
+                f"({self._gsq_eta.total_layers} remaining) | "
+                f"moe_layers=0/{self._gsq_eta.total_moe_layers} completed "
+                f"({self._gsq_eta.total_moe_layers} remaining) | "
+                f"experts=0/{self._gsq_eta.total_experts} completed | "
                 f"expert projections={hidden_size}x{self.fused_expert_intermediate_size} "
-                "(gate/up/down).",
+                "(gate/up/down) | ETA=pending first expert timing sample.",
                 flush=True,
             )
         if getattr(cfg, "hidden_size_per_layer_input", 0):
@@ -96,26 +97,35 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
 
     def gsq_eta_begin_layer(self, layer_index):
         self._gsq_eta.begin_layer(layer_index)
+        self._report_gsq_architecture_eta(layer_index)
 
     def _report_gsq_architecture_eta(self, layer_index):
-        estimate = self._gsq_eta.estimate(layer_index)
-        if estimate is None or self.rank != 0:
+        if self.rank != 0:
             return
-        completed = estimate["completed_experts"]
-        total = estimate["total_experts"]
-        percentage = 100.0 * completed / max(1, total)
-        confidence = "provisional" if estimate["provisional"] else "architecture-weighted"
+        estimate = self._gsq_eta.estimate(layer_index)
+        if estimate is None:
+            completed_layers = len(self._gsq_eta.completed_layers)
+            completed_moe_layers = sum(
+                1
+                for profile in self._gsq_eta.profiles
+                if profile["kind"] == "moe"
+                and int(profile["index"]) in self._gsq_eta.completed_layers
+            )
+            print(
+                "[GSQ MODEL-WIDE ETA] scope=all-decoder-layers | "
+                f"current_layer={int(layer_index) + 1}/{self._gsq_eta.total_layers} | "
+                f"decoder_layers={completed_layers}/{self._gsq_eta.total_layers} "
+                f"completed ({self._gsq_eta.total_layers - completed_layers} remaining) | "
+                f"moe_layers={completed_moe_layers}/{self._gsq_eta.total_moe_layers} "
+                f"completed ({self._gsq_eta.total_moe_layers - completed_moe_layers} remaining) | "
+                f"experts=0/{self._gsq_eta.total_experts} completed | "
+                "ETA=pending first expert timing sample.",
+                flush=True,
+            )
+            return
+
         remaining = self._format_eta_seconds(estimate["remaining_seconds"])
-        average = estimate["average_expert_seconds"]
-        print(
-            "[GSQ MODEL ETA] "
-            f"experts={completed}/{total} ({percentage:.2f}%) | "
-            f"layers={estimate['total_layers']} "
-            f"(MoE={estimate['total_moe_layers']}) | "
-            f"avg_expert={average:.2f}s | remaining~{remaining} | "
-            f"estimate={confidence}",
-            flush=True,
-        )
+        print(format_model_eta(estimate, remaining), flush=True)
 
     def gsq_eta_finish_layer(self, layer_index):
         self._gsq_eta.finish_layer(layer_index)

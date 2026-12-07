@@ -8,6 +8,33 @@ from time import monotonic
 from typing import Any
 
 
+def format_model_eta(estimate: dict[str, Any], eta_text: str) -> str:
+    """Format an explicit whole-decoder-model ETA with layer and expert counts."""
+    completed_experts = int(estimate["completed_experts"])
+    total_experts = int(estimate["total_experts"])
+    expert_percentage = (
+        100.0 * completed_experts / total_experts if total_experts else 100.0
+    )
+    confidence = "provisional" if estimate["provisional"] else "architecture-weighted"
+    return (
+        "[GSQ MODEL-WIDE ETA] scope=all-decoder-layers | "
+        f"current_layer={int(estimate['current_layer']) + 1}/{estimate['total_layers']} | "
+        f"decoder_layers={estimate['completed_layers']}/{estimate['total_layers']} "
+        f"completed ({estimate['remaining_layers']} remaining) | "
+        f"moe_layers={estimate['completed_moe_layers']}/{estimate['total_moe_layers']} "
+        f"completed ({estimate['remaining_moe_layers']} remaining) | "
+        f"experts={completed_experts}/{total_experts} completed "
+        f"({estimate['remaining_experts']} remaining, {expert_percentage:.2f}%) | "
+        f"remaining~{eta_text} | "
+        f"avg_expert={estimate['average_expert_seconds']:.2f}s | "
+        f"components=experts:{estimate['remaining_expert_seconds']:.1f}s,"
+        f"setup:{estimate['remaining_setup_seconds']:.1f}s,"
+        f"dense:{estimate['remaining_dense_seconds']:.1f}s,"
+        f"layer_overhead:{estimate['remaining_layer_overhead_seconds']:.1f}s | "
+        f"estimate={confidence}"
+    )
+
+
 class GSQArchitectureETA:
     """Estimate remaining GSQ work from measured phases and actual layer structure."""
 
@@ -179,12 +206,29 @@ class GSQArchitectureETA:
             + remaining_dense_seconds
             + remaining_layer_overhead
         )
+        completed_layers = len(self.completed_layers)
+        completed_moe_layers = sum(
+            1
+            for profile in self.profiles
+            if profile["kind"] == "moe"
+            and int(profile["index"]) in self.completed_layers
+        )
+        remaining_decoder_layers = max(0, self.total_layers - completed_layers)
+        remaining_moe_layers = max(0, self.total_moe_layers - completed_moe_layers)
+        remaining_experts = max(0, self.total_experts - completed_experts)
+
         return {
             "remaining_seconds": remaining_seconds,
             "completed_experts": completed_experts,
+            "remaining_experts": remaining_experts,
             "total_experts": self.total_experts,
+            "completed_layers": completed_layers,
+            "remaining_layers": remaining_decoder_layers,
             "total_layers": self.total_layers,
+            "completed_moe_layers": completed_moe_layers,
+            "remaining_moe_layers": remaining_moe_layers,
             "total_moe_layers": self.total_moe_layers,
+            "current_layer": current_index,
             "average_expert_seconds": total_seconds / len(self.expert_samples),
             "remaining_expert_seconds": remaining_expert_seconds,
             "remaining_setup_seconds": remaining_setup_seconds,

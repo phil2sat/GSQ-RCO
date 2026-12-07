@@ -67,6 +67,49 @@ class GSQArchitectureETATests(unittest.TestCase):
         self.assertEqual(len(eta.completed_experts), 256)
         self.assertEqual(eta.completed_layers, {0, 1})
 
+    def test_estimate_reports_remaining_decoder_and_moe_layers(self) -> None:
+        eta = GSQArchitectureETA(make_profiles(moe_layers=3))
+        with patch("integration.gsq_eta.monotonic", return_value=100.0):
+            eta.begin_layer(0)
+            eta.record_expert(0, 0, 2.0)
+
+        estimate = eta.estimate(0)
+        self.assertIsNotNone(estimate)
+        self.assertEqual(estimate["completed_layers"], 0)
+        self.assertEqual(estimate["remaining_layers"], 3)
+        self.assertEqual(estimate["completed_moe_layers"], 0)
+        self.assertEqual(estimate["remaining_moe_layers"], 3)
+        self.assertEqual(estimate["completed_experts"], 1)
+        self.assertEqual(estimate["remaining_experts"], 383)
+
+    def test_estimate_counts_completed_layers_after_layer_finish(self) -> None:
+        eta = GSQArchitectureETA(make_profiles(moe_layers=3))
+        with patch("integration.gsq_eta.monotonic", side_effect=[100.0, 110.0]):
+            eta.begin_layer(0)
+            eta.record_expert(0, 0, 2.0)
+            finished = eta.finish_layer(0)
+
+        self.assertEqual(finished["completed_layers"], 1)
+        self.assertEqual(finished["remaining_layers"], 2)
+        self.assertEqual(finished["completed_moe_layers"], 1)
+        self.assertEqual(finished["remaining_moe_layers"], 2)
+        self.assertEqual(finished["remaining_experts"], 383)
+
+    def test_model_eta_format_explicitly_covers_all_decoder_layers(self) -> None:
+        from integration.gsq_eta import format_model_eta
+
+        eta = GSQArchitectureETA(make_profiles(moe_layers=30))
+        eta.begin_layer(0)
+        eta.record_expert(0, 0, 2.0)
+        estimate = eta.estimate(0)
+        line = format_model_eta(estimate, "01:23:45")
+
+        self.assertIn("scope=all-decoder-layers", line)
+        self.assertIn("decoder_layers=0/30 completed (30 remaining)", line)
+        self.assertIn("moe_layers=0/30 completed (30 remaining)", line)
+        self.assertIn("experts=1/3840 completed (3839 remaining", line)
+        self.assertIn("remaining~01:23:45", line)
+
     def test_dense_layers_are_counted_without_inventing_experts(self) -> None:
         eta = GSQArchitectureETA(make_profiles(moe_layers=2, dense_layers=2))
         self.assertEqual(eta.total_layers, 4)
