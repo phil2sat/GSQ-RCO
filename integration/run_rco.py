@@ -257,13 +257,17 @@ def patch_rco_quantizer_source(source: str) -> str:
     return source
 
 def _force_ipv4_process_group() -> None:
-    """Force process-group and direct TCPStore creation onto IPv4 loopback."""
+    """Force process-group and available TCPStore creation onto IPv4 loopback."""
     import torch.distributed as dist
     import torch.distributed.distributed_c10d as c10d
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     original_init_process_group = dist.init_process_group
-    original_tcp_store = c10d.TCPStore
+
+    # PyTorch does not expose TCPStore from the same module in every release.
+    original_tcp_store = getattr(dist, "TCPStore", None)
+    if original_tcp_store is None:
+        original_tcp_store = getattr(c10d, "TCPStore", None)
 
     def init_process_group(*args, **kwargs):
         positional = list(args)
@@ -307,26 +311,38 @@ def _force_ipv4_process_group() -> None:
         )
         return original_init_process_group(*positional, **kwargs)
 
-    def tcp_store_ipv4(*args, **kwargs):
-        positional = list(args)
-        host = positional[0] if positional else kwargs.get("host_name")
-        if host in {"localhost", "::1"}:
-            host = "127.0.0.1"
-            if positional:
-                positional[0] = host
-                kwargs.pop("host_name", None)
-            else:
-                kwargs["host_name"] = host
+    dist.init_process_group = init_process_group
+
+    if original_tcp_store is not None:
+        def tcp_store_ipv4(*args, **kwargs):
+            positional = list(args)
+            host = positional[0] if positional else kwargs.get("host_name")
+            if host in {"localhost", "::1"}:
+                host = "127.0.0.1"
+                if positional:
+                    positional[0] = host
+                    kwargs.pop("host_name", None)
+                else:
+                    kwargs["host_name"] = host
+            port = positional[1] if len(positional) > 1 else kwargs.get("port")
+            print(
+                f"[RCO DISTRIBUTED] TCPStore host={host!r} port={port!r}",
+                flush=True,
+            )
+            return original_tcp_store(*positional, **kwargs)
+
+        # Patch only aliases that this PyTorch version actually exports.
+        if hasattr(dist, "TCPStore"):
+            dist.TCPStore = tcp_store_ipv4
+        if hasattr(c10d, "TCPStore"):
+            c10d.TCPStore = tcp_store_ipv4
+    else:
         print(
-            f"[RCO DISTRIBUTED] TCPStore host={host!r} "
-            f"port={positional[1] if len(positional) > 1 else kwargs.get('port')!r}",
+            "[RCO DISTRIBUTED] TCPStore Python alias unavailable; "
+            "using IPv4 init_method enforcement only",
             flush=True,
         )
-        return original_tcp_store(*positional, **kwargs)
 
-    dist.init_process_group = init_process_group
-    dist.TCPStore = tcp_store_ipv4
-    c10d.TCPStore = tcp_store_ipv4
     print(
         f"[RCO DISTRIBUTED] IPv4 enforcement active; "
         f"MASTER_ADDR={os.environ['MASTER_ADDR']} "
