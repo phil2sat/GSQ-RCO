@@ -97,7 +97,7 @@ class AuditProgress:
         self.finished = False
         self.owns_stream = False
         self.stream = self._open_progress_stream()
-        self.interactive = self.stream is not sys.stdout
+        self.interactive = bool(getattr(self.stream, "isatty", lambda: False)())
         self.report_step = max(1, total // (64 if self.interactive else 20))
         self.terminal_width = self._terminal_width()
 
