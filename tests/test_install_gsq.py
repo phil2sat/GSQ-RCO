@@ -240,6 +240,8 @@ def get_model_wrapper():
 
 def train_all_layers():
         num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
+                layer_start = time.time()
+                elapsed_total = layer_start - run_start
         report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
         trainer.train_layer(layer, train_all, val_all, logger,
                             layer_idx=layer_idx, num_layers=num_layers)
