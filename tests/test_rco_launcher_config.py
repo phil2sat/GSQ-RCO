@@ -1,4 +1,4 @@
-"""Regression tests for the RCO distributed launcher network binding."""
+"""Regression tests for the RCO single-worker IPv4 distributed launch."""
 
 from __future__ import annotations
 
@@ -48,13 +48,17 @@ class RcoLauncherNetworkTests(unittest.TestCase):
         for path, source in launchers:
             with self.subTest(path=path):
                 self.assertNotIn("--standalone", source)
+        self.assertNotIn("torch.distributed.run", source)
+        self.assertIn("export RANK=0", source)
+        self.assertIn("export WORLD_SIZE=1", source)
+        self.assertIn('exec python "$ROOT/integration/run_rco.py"', source)
                 self.assertIn('export MASTER_ADDR="127.0.0.1"', source)
                 self.assertIn('export GLOO_SOCKET_IFNAME="lo"', source)
                 self.assertIn('export NCCL_SOCKET_IFNAME="=lo"', source)
                 self.assertIn('export NCCL_SOCKET_FAMILY="AF_INET"', source)
-                self.assertIn("--rdzv-backend=static", source)
-                self.assertIn('--master-addr="$MASTER_ADDR"', source)
-                self.assertIn('--master-port="$MASTER_PORT"', source)
+                self.assertNotIn("--rdzv-backend", source)
+                self.assertNotIn("--master-addr", source)
+                self.assertNotIn("--master-port", source)
                 self.assertIn('RCO_MASTER_PORT="${RCO_MASTER_PORT:-29500}"', source)
 
 
