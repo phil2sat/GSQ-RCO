@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Capture every pipeline stage in the same live, user-visible log.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/current_run_log.sh"
+
 # Use only the isolated TheRock SDK and its Axolotl Python overlay.
 THEROCK_ROOT="${THEROCK_ROOT:-$HOME/therock}"
 if [[ ! -r "$THEROCK_ROOT/activate" ]]; then
