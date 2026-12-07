@@ -8,8 +8,11 @@ matrices for all 128 experts resident at the same time.
 from __future__ import annotations
 
 import gc
+import json
 import os
 import re
+import time
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
 import torch
@@ -17,6 +20,7 @@ import torch.nn as nn
 
 from common import to, maybe_first_element
 from quant.quantizer import Quantizer as UpstreamQuantizer
+from quant.rco_rtn import ZeroTokenRTNHandle
 from quant.model_utils import (
     InputCollector,
     ForwardInterrupt,
@@ -341,10 +345,123 @@ class Gemma4Quantizer(UpstreamQuantizer):
         self._quant_group(handles, bitwidth_options, self._calibration_bitwidth)
         del handles, hooks
 
+    def _quantize_expert_handles_with_rtn(
+        self,
+        handles: Dict[str, object],
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+        block_id: int,
+        expert_id: int,
+    ) -> None:
+        """Use RTN only for expert projections that received zero activations."""
+        calibrated_handles = {}
+        zero_token_handles = {}
+        pending_records = []
+
+        for name, handle in handles.items():
+            if handle.H is None:
+                sample_count = int(getattr(handle, "num_samples", 0))
+                if sample_count != 0:
+                    raise RuntimeError(
+                        f"Inconsistent FastOBQ state for {name}: H is missing but "
+                        f"num_samples={sample_count}. Refusing the RTN fallback."
+                    )
+                zero_token_handles[name] = ZeroTokenRTNHandle(handle)
+                pending_records.append({
+                    "module_name": name,
+                    "decoder_layer": int(block_id),
+                    "expert_id": int(expert_id),
+                    "projection": name.rsplit(".", 1)[-1],
+                    "method": "RTN",
+                    "calibration_tokens": 0,
+                    "calibration_samples": 0,
+                    "weight_shape": [int(value) for value in handle.W_shape],
+                    "weight_dtype": str(handle.W_dtype).replace("torch.", ""),
+                    "group_size": int(handle.group_size or handle.d_col),
+                    "bitwidths": [int(bits) for bits in bitwidth_options],
+                    "candidate_files": [
+                        os.path.join(self.save_dir, name, f"{int(bits)}.pth")
+                        for bits in bitwidth_options
+                    ],
+                    "qparams_files": [
+                        os.path.join(self.save_dir, name, f"{int(bits)}_qparams.pt")
+                        for bits in bitwidth_options
+                    ],
+                })
+            else:
+                calibrated_handles[name] = handle
+
+        if calibrated_handles:
+            self._quant_group(
+                calibrated_handles, bitwidth_options, calibration_bitwidth
+            )
+        if zero_token_handles:
+            self._quant_group(
+                zero_token_handles, bitwidth_options, calibration_bitwidth
+            )
+            self._rtn_fallback_records.extend(pending_records)
+
+    def _write_rtn_fallback_report(
+        self, bitwidth_options: List[int], calibration_bitwidth: int
+    ) -> None:
+        """Atomically write a machine-readable report after a successful run."""
+        from quant import dist_utils
+
+        if not dist_utils.is_main():
+            return
+
+        records = list(self._rtn_fallback_records)
+        report_path = os.environ.get(
+            "RCO_RTN_REPORT_PATH",
+            os.path.join(self.save_dir, "rtn-fallback-report.json"),
+        )
+        os.makedirs(os.path.dirname(os.path.abspath(report_path)), exist_ok=True)
+        completed_at = datetime.now(timezone.utc)
+        started_at = self._rtn_started_at
+        report = {
+            "schema_version": 1,
+            "status": "PASS",
+            "method": "RTN",
+            "model": getattr(self.model.config, "_name_or_path", None),
+            "started_at_utc": started_at.isoformat(),
+            "completed_at_utc": completed_at.isoformat(),
+            "duration_seconds": round(time.perf_counter() - self._rtn_started_clock, 6),
+            "quantization": {
+                "bitwidths": [int(bits) for bits in bitwidth_options],
+                "calibration_bitwidth": int(calibration_bitwidth),
+            },
+            "summary": {
+                "fallback_modules": len(records),
+                "fallback_experts": len({
+                    (item["decoder_layer"], item["expert_id"]) for item in records
+                }),
+                "zero_token_modules": sum(
+                    1 for item in records if item["calibration_tokens"] == 0
+                ),
+            },
+            "fallbacks": records,
+        }
+        temporary_path = f"{report_path}.{os.getpid()}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as report_file:
+            json.dump(report, report_file, indent=2, sort_keys=True)
+            report_file.write("\n")
+            report_file.flush()
+            os.fsync(report_file.fileno())
+        os.replace(temporary_path, report_path)
+        print(
+            f"[RCO RTN] Report: {report_path} "
+            f"(fallback_modules={len(records)}, "
+            f"fallback_experts={report['summary']['fallback_experts']})",
+            flush=True,
+        )
+
     @torch.no_grad()
     def quantize(self, bitwidth_options: List[int], calibration_bitwidth: int):
         device = self.device or next(self.model.parameters()).device
         self._calibration_bitwidth = calibration_bitwidth
+        self._rtn_fallback_records = []
+        self._rtn_started_at = datetime.now(timezone.utc)
+        self._rtn_started_clock = time.perf_counter()
 
         blocks = self._get_submodule(self.block_modules)
         language_model = self._language_model()
@@ -503,16 +620,13 @@ class Gemma4Quantizer(UpstreamQuantizer):
                         for hook in hooks.values():
                             hook.remove()
 
-                    missing = [
-                        name for name, handle in handles.items() if handle.H is None
-                    ]
-                    if missing:
-                        raise RuntimeError(
-                            f"Expert {expert_id} in block {block_id} received no "
-                            "calibration tokens. Increase calibration_tokens or "
-                            "change the official RCO dataset."
-                        )
-                    self._quant_group(handles, bitwidth_options, calibration_bitwidth)
+                    self._quantize_expert_handles_with_rtn(
+                        handles,
+                        bitwidth_options,
+                        calibration_bitwidth,
+                        block_id,
+                        expert_id,
+                    )
                     del handles, hooks
                     if self.verbose and (expert_id + 1) % 16 == 0:
                         from quant import dist_utils
@@ -553,3 +667,5 @@ class Gemma4Quantizer(UpstreamQuantizer):
         for cfg, value in cache_values:
             if value is not None:
                 cfg.use_cache = value
+
+        self._write_rtn_fallback_report(bitwidth_options, calibration_bitwidth)
