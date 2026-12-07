@@ -120,12 +120,14 @@ def unfuse_gemma4_block(block: nn.Module) -> bool:
     for expert_id in range(num_experts):
         expert = Gemma4SingleExpert.__new__(Gemma4SingleExpert)
         nn.Module.__init__(expert)
+        # Construct empty linear shells on meta to avoid initializing and
+        # immediately discarding several gigabytes of random expert weights.
         expert.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False,
-                                     device=gate_up.device, dtype=gate_up.dtype)
+                                     device="meta", dtype=gate_up.dtype)
         expert.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False,
-                                   device=gate_up.device, dtype=gate_up.dtype)
+                                   device="meta", dtype=gate_up.dtype)
         expert.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False,
-                                     device=down.device, dtype=down.dtype)
+                                     device="meta", dtype=down.dtype)
 
         # These parameters are views into the original fused storage. No tensor
         # copy is made; the fused storage is released as the views are quantized.
