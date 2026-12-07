@@ -1,8 +1,8 @@
 """RCO support for Gemma 4 hybrid-attention models with fused MoE experts.
 
 The quantizer keeps the upstream RCO FastOBQ/QLinear/qparams pipeline. It
-streams MoE calibration expert-by-expert so the WX 9100 does not need Hessian
-matrices for all 128 experts resident at the same time.
+calibrates configurable groups of MoE experts in each decoder-block pass to
+reduce repeated full-block execution while bounding concurrent Hessian memory.
 """
 
 from __future__ import annotations
@@ -624,18 +624,38 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
 
             if isinstance(getattr(block, "experts", None), Gemma4UnfusedExperts):
-                for expert_id in range(block.experts.num_experts):
-                    expert_prefix = f"{prefix}experts.{expert_id}."
-                    expert_layers = select_layers(
-                        self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
+                expert_count = block.experts.num_experts
+                group_size_value = os.environ.get("RCO_EXPERT_CALIBRATION_GROUP_SIZE", "8")
+                try:
+                    expert_group_size = int(group_size_value)
+                except ValueError as error:
+                    raise ValueError(
+                        "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer."
+                    ) from error
+                if expert_group_size < 1:
+                    raise ValueError(
+                        "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer."
                     )
-                    if not expert_layers:
-                        raise RuntimeError(
-                            f"No RCO linear layers found for expert {expert_id} "
-                            f"in decoder block {block_id}."
+
+                for group_start in range(0, expert_count, expert_group_size):
+                    group_ids = range(
+                        group_start, min(group_start + expert_group_size, expert_count)
+                    )
+                    group_layers = {}
+                    for expert_id in group_ids:
+                        expert_prefix = f"{prefix}experts.{expert_id}."
+                        expert_layers = select_layers(
+                            self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
                         )
+                        if not expert_layers:
+                            raise RuntimeError(
+                                f"No RCO linear layers found for expert {expert_id} "
+                                f"in decoder block {block_id}."
+                            )
+                        group_layers.update(expert_layers)
+
                     handles, hooks = self._prepare_hooks_and_handles(
-                        bitwidth_options, expert_layers
+                        bitwidth_options, group_layers
                     )
                     expert_calibration_shared_states = [
                         dict(state) for state in shared_states
@@ -652,19 +672,35 @@ class Gemma4Quantizer(UpstreamQuantizer):
                         for hook in hooks.values():
                             hook.remove()
 
-                    self._quantize_expert_handles_with_rtn(
-                        handles,
-                        bitwidth_options,
-                        calibration_bitwidth,
-                        block_id,
-                        expert_id,
-                    )
-                    del handles, hooks
-                    if self.verbose and (expert_id + 1) % 16 == 0:
+                    for expert_id in group_ids:
+                        expert_prefix = f"{prefix}experts.{expert_id}."
+                        expert_handles = {
+                            name: handle
+                            for name, handle in handles.items()
+                            if name.startswith(expert_prefix)
+                        }
+                        if not expert_handles:
+                            raise RuntimeError(
+                                f"No RCO handles were created for expert {expert_id} "
+                                f"in decoder block {block_id}."
+                            )
+                        self._quantize_expert_handles_with_rtn(
+                            expert_handles,
+                            bitwidth_options,
+                            calibration_bitwidth,
+                            block_id,
+                            expert_id,
+                        )
+                        del expert_handles
+
+                    del handles, hooks, group_layers
+                    completed_experts = min(group_start + expert_group_size, expert_count)
+                    if self.verbose:
                         from quant import dist_utils
                         dist_utils.print_on_main(
-                            f"  Quantized experts {expert_id + 1}/{block.experts.num_experts} "
-                            f"in decoder block {block_id}."
+                            f"  Quantized experts {completed_experts}/{expert_count} "
+                            f"in decoder block {block_id} "
+                            f"(group_size={expert_group_size})."
                         )
                     gc.collect()
                     torch.cuda.empty_cache()
