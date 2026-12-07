@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/scripts/runtime.sh"
+gsq_rco_log_stage "${BASH_SOURCE[0]}"
 mkdir -p "$ROOT/vendor"
 
 if [[ ! -d "$ROOT/vendor/GSQ/.git" ]]; then
