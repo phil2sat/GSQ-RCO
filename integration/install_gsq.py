@@ -252,11 +252,11 @@ def patch_gsq_main_progress(source: str) -> str:
         "report_layer(layer_idx, progress_total_layers,",
     )
     throughput_pattern = re.compile(
-        r"(?m)^(\\s*)layer_idx, num_layers, layer_time, gptq_time, train_time,"
+        r"(?m)^(\s*)layer_idx, num_layers, layer_time, gptq_time, train_time,"
     )
     if "layer_idx, progress_total_layers, layer_time, gptq_time, train_time," not in source:
         source, count = throughput_pattern.subn(
-            r"\\1layer_idx, progress_total_layers, layer_time, gptq_time, train_time,",
+            r"\1layer_idx, progress_total_layers, layer_time, gptq_time, train_time,",
             source,
             count=1,
         )
@@ -310,7 +310,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
         source = source.replace(old_interval, new_interval, 1)
 
     initial_pattern = re.compile(
-        r"(?ms)^                num_batches = \(val_all\['input'\]\.shape\[0\].*?"
+        r"(?ms)^                num_batches = .*?"
         r"(?=^            epoch_losses = \[\])"
     )
     if "Layer {layer_name} | Initial validation" not in source:
@@ -398,7 +398,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream Gumbel optimizer-step report.")
 
     final_pattern = re.compile(
-        r"(?ms)^            num_batches = \(val_all\['input'\]\.shape\[0\].*?"
+        r"(?ms)^            num_batches = .*?"
         r"(?=^            avg_train_loss = )"
     )
     if "Layer {layer_name} | Validation epoch" not in source:
