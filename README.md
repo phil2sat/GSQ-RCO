@@ -236,8 +236,6 @@ GSQ_DTYPE=fp32 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
 
 Accepted values are `fp32` / `float32`, `bf16` / `bfloat16`, and `fp16` / `float16`. The default is `fp32` when the variable is omitted. The runner prints the normalized selection before launching GSQ. This setting does not change `data.num_samples`, GSQ/GPTQ bitwidths, group size, or RCO's explicit FP32 quantization path. FP16 support is wired through the dtype selection but still requires numerical and performance qualification on the target GFX900 device.
 
-GSQ step-level timing is independently optional. It is disabled by default; enable it with `GSQ_STEP_TIMING=1`. Its instrumentation adds synchronization overhead and should not be enabled when measuring normal throughput.
-
 Enable the existing GSQ step instrumentation with:
 
 ```bash

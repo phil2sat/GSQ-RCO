@@ -28,8 +28,6 @@ def normalize_gsq_dtype(value: str) -> str:
         ) from None
 
 
-
-
 def _replace_once(source: str, old: str, new: str, label: str) -> str:
     if new in source:
         return source

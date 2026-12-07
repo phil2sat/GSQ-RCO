@@ -1,9 +1,10 @@
 import os
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
 
 from integration.fp32_gsq_patch import (
     normalize_gsq_dtype,
@@ -12,7 +13,7 @@ from integration.fp32_gsq_patch import (
 )
 
 
-class NormalizeGsqdtypeTests(unittest.TestCase):
+class NormalizeGsqDtypeTests(unittest.TestCase):
     def test_accepts_all_precision_aliases(self):
         expected = {
             "fp32": "float32",
@@ -97,6 +98,11 @@ def load_config(path):
 
 
 class PatchRouterCacheDtypeTests(unittest.TestCase):
+    TORCH_STUB = types.ModuleType("torch")
+    TORCH_STUB.float32 = object()
+    TORCH_STUB.bfloat16 = object()
+    TORCH_STUB.float16 = object()
+
     SOURCE = '''import torch
 
 def build_routing(weight_dtype=torch.bfloat16):
@@ -110,14 +116,15 @@ class RouterCache:
     def test_router_cache_defaults_follow_environment(self):
         patched = patch_router_cache(self.SOURCE)
         for selected, expected in (
-            ("fp32", torch.float32),
-            ("bf16", torch.bfloat16),
-            ("fp16", torch.float16),
+            ("fp32", self.TORCH_STUB.float32),
+            ("bf16", self.TORCH_STUB.bfloat16),
+            ("fp16", self.TORCH_STUB.float16),
         ):
             with self.subTest(selected=selected):
                 namespace = {}
-                with patch.dict(os.environ, {"GSQ_DTYPE": selected}, clear=False):
-                    exec(compile(patched, "<patched-router-cache>", "exec"), namespace)
+                with patch.dict(sys.modules, {"torch": self.TORCH_STUB}):
+                    with patch.dict(os.environ, {"GSQ_DTYPE": selected}, clear=False):
+                        exec(compile(patched, "<patched-router-cache>", "exec"), namespace)
                 self.assertIs(
                     namespace["RouterCache"].__init__.__defaults__[0],
                     expected,
@@ -127,9 +134,18 @@ class RouterCache:
                     expected,
                 )
 
+    def test_router_patch_supports_each_upstream_default_dtype(self):
+        for default_dtype in ("bfloat16", "float16", "float32"):
+            with self.subTest(default_dtype=default_dtype):
+                source = self.SOURCE.replace("torch.bfloat16", f"torch.{default_dtype}")
+                patched = patch_router_cache(source)
+                self.assertEqual(patched.count("weight_dtype=_gsq_runtime_dtype()"), 2)
+
     def test_patch_is_idempotent(self):
         once = patch_router_cache(self.SOURCE)
         self.assertEqual(patch_router_cache(once), once)
+
+
 
 
 if __name__ == "__main__":
