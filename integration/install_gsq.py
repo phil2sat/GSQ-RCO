@@ -48,125 +48,180 @@ def _replace_function(source: str, function_name: str, next_function: str, repla
 def patch_progress_reporter(source: str) -> str:
     """Add a live progress ticker and distinguish active from completed layers."""
     if "import sys\n" not in source:
-        source = source.replace("import os\n", "import os\nimport sys\nimport threading\nimport time\n", 1)
+        source = source.replace(
+            "import os\n",
+            "import os\nimport sys\nimport atexit\nimport threading\nimport time\n",
+            1,
+        )
+    elif "import atexit\n" not in source:
+        source = source.replace("import sys\n", "import sys\nimport atexit\n", 1)
     if "_OUTPUT_LOCK = threading.Lock()" not in source:
-        source = source.replace('_SEP = "─" * 60', '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()\n_TTY_PROGRESS_WIDTH = 0', 1)
+        source = source.replace(
+            '_SEP = "─" * 60',
+            '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()\n_ACTIVE_PROGRESS = None',
+            1,
+        )
     if "class LiveProgress:" not in source:
         marker = "\ndef report_layer("
         live_progress = '''
 
 class LiveProgress:
-    """Render a live progress bar with throughput, elapsed time, and ETA."""
+    """Render a compact, audit-style progress bar without flooding run logs."""
 
     def __init__(self, label, total, unit="steps", report_interval=10):
         self.label = str(label)
         self.total = max(1, int(total))
         self.unit = unit
-        self.report_interval = max(1, int(report_interval))
+        self.started = time.monotonic()
         self.completed = 0
-        self.detail = ""
-        self.started_at = time.monotonic()
-        self.last_update_at = self.started_at
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._thread = None
-        self._closed = False
+        self.current = "starting"
+        self.last_reported = 0
+        self.lock = threading.Lock()
+        self.output_lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+        self.finished = False
+        self.owns_stream = False
+        self.stream = self._open_progress_stream()
+        self.interactive = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.report_step = max(1, self.total // (64 if self.interactive else 20))
+        self.terminal_width = self._terminal_width()
+
+    def _open_progress_stream(self):
+        """Prefer the controlling terminal so transient updates stay out of log files."""
+        if sys.stdout.isatty():
+            return sys.stdout
+        try:
+            stream = open("/dev/tty", "w", encoding="utf-8", buffering=1)
+            if os.isatty(stream.fileno()):
+                self.owns_stream = True
+                return stream
+            stream.close()
+        except OSError:
+            pass
+        return sys.stdout
+
+    def _terminal_width(self):
+        try:
+            return max(60, os.get_terminal_size(self.stream.fileno()).columns)
+        except (AttributeError, OSError):
+            return 120
+
+    @staticmethod
+    def _format_duration(seconds):
+        if seconds is None:
+            return "--:--"
+        value = max(0, int(seconds))
+        hours, remainder = divmod(value, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
 
     def start(self):
-        self._render(force=True)
-        self._thread = threading.Thread(
-            target=self._ticker,
-            name="gsq-progress",
-            daemon=True,
-        )
-        self._thread.start()
+        global _ACTIVE_PROGRESS
+        atexit.register(self._cleanup)
+        with _OUTPUT_LOCK:
+            _ACTIVE_PROGRESS = self
+        self._emit()
+        if self.interactive:
+            self.thread.start()
         return self
 
     def update(self, completed, detail=""):
-        with self._lock:
+        should_report = False
+        with self.lock:
             self.completed = min(self.total, max(0, int(completed)))
-            self.detail = str(detail)
-            self.last_update_at = time.monotonic()
-            should_report = (
-                self.completed == 0
-                or self.completed % self.report_interval == 0
-                or self.completed == self.total
-            )
+            if detail:
+                self.current = str(detail)
+            if (
+                self.completed == self.total
+                or self.completed - self.last_reported >= self.report_step
+            ):
+                self.last_reported = self.completed
+                should_report = True
         if should_report:
-            self._render(force=True)
+            self._emit()
+
+    def set_current(self, description):
+        with self.lock:
+            self.current = str(description)
+
+    def _render(self, completed, current):
+        elapsed_seconds = max(time.monotonic() - self.started, 0.001)
+        rate = completed / elapsed_seconds
+        remaining = (
+            (self.total - completed) / rate
+            if completed and rate > 0
+            else None
+        )
+        percentage = min(100.0, 100.0 * completed / self.total)
+        elapsed = self._format_duration(elapsed_seconds)
+        eta = self._format_duration(remaining)
+
+        bar_width = 20
+        filled = min(bar_width, int(bar_width * percentage / 100.0))
+        bar = "█" * filled + "░" * (bar_width - filled)
+        count = f"{completed:,}/{self.total:,}"
+        rate_unit = "step/s" if self.unit == "steps" else "batch/s"
+        timing = f"[{elapsed}<{eta}, {rate:.2f} {rate_unit}]"
+        prefix = f"GSQ {self.label}: {percentage:5.1f}%|{bar}| {count} {timing} "
+        available = max(0, self.terminal_width - len(prefix) - 1)
+        if len(current) > available:
+            current = current[: max(0, available - 1)] + "…"
+        return prefix + current
+
+    def _emit(self, final=False):
+        with self.lock:
+            completed = self.completed
+            current = self.current
+        line = self._render(completed, current)
+
+        with self.output_lock:
+            if self.interactive:
+                self.stream.write("\\r\\x1b[2K" + line)
+                if final:
+                    self.stream.write("\\n")
+                self.stream.flush()
+            else:
+                print(f"[GSQ] {line}", file=self.stream, flush=True)
+
+    def _heartbeat(self):
+        while not self.stop_event.wait(1.0):
+            self._emit()
+
+    def finish(self, status="DONE"):
+        global _ACTIVE_PROGRESS
+        self.stop_event.set()
+        if self.thread.is_alive():
+            self.thread.join()
+        with self.lock:
+            self.current = status
+        self._emit(final=True)
+        self.finished = True
+        with _OUTPUT_LOCK:
+            if _ACTIVE_PROGRESS is self:
+                _ACTIVE_PROGRESS = None
+        if self.owns_stream:
+            self.stream.close()
 
     def close(self, status="DONE"):
-        if self._closed:
-            return
-        self._closed = True
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-        self._render(force=True, complete=True, status=status)
+        self.finish(status=status)
 
-    def _ticker(self):
-        wait_seconds = 1.0 if sys.stdout.isatty() else 5.0
-        while not self._stop.wait(wait_seconds):
-            self._render(force=True)
-
-    def _render(self, force=False, complete=False, status="RUNNING"):
-        global _TTY_PROGRESS_WIDTH
-        if not _ENABLED:
-            return
-
-        now = time.monotonic()
-        with self._lock:
-            completed = self.completed
-            detail = self.detail
-            last_update_at = self.last_update_at
-        elapsed = max(0.0, now - self.started_at)
-        active_completed = completed if complete else min(completed, self.total - 1)
-        pct = _pct(active_completed, self.total)
-        rate = completed / elapsed if elapsed > 0 and completed > 0 else None
-        eta = (
-            (self.total - active_completed) / rate
-            if rate is not None and rate > 0 and not complete
-            else (0.0 if complete and completed >= self.total else None)
-        )
-        width = 20
-        filled = min(width, int(width * pct / 100.0))
-        bar = "█" * filled + "░" * (width - filled)
-        rate_unit = "step/s" if self.unit == "steps" else "batch/s"
-        rate_text = f"{rate:.2f} {rate_unit}" if rate is not None else f"-- {rate_unit}"
-        eta_text = _fmt_time(eta)
-        if complete:
-            activity = status if completed >= self.total else "INCOMPLETE"
-        elif completed >= self.total:
-            activity = "Finalizing phase"
-        else:
-            active_item = completed + 1
-            singular_unit = {"steps": "Step", "batches": "Batch"}.get(
-                self.unit, self.unit.rstrip("s").capitalize()
-            )
-            activity = (
-                f"{singular_unit} {active_item} +"
-                f"{_fmt_time(now - last_update_at)}"
-            )
-        detail_text = f" | {detail}" if detail else ""
-        line = (
-            f"  [GSQ] {self.label} | {bar} {pct:4.1f}% "
-            f"{active_completed:,}/{self.total:,} | {rate_text} "
-            f"| t={_fmt_time(elapsed)} | ETA={eta_text} "
-            f"| {activity}{detail_text}"
-        )
-
+    def _cleanup(self):
+        global _ACTIVE_PROGRESS
+        self.stop_event.set()
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join()
+        if self.interactive and not self.finished:
+            with self.output_lock:
+                self.stream.write("\\r\\x1b[2K\\n")
+                self.stream.flush()
         with _OUTPUT_LOCK:
-            if sys.stdout.isatty():
-                padding = max(0, _TTY_PROGRESS_WIDTH - len(line))
-                sys.stdout.write("\\r" + line + (" " * padding))
-                if complete:
-                    sys.stdout.write("\\n")
-                    _TTY_PROGRESS_WIDTH = 0
-                else:
-                    _TTY_PROGRESS_WIDTH = len(line)
-                sys.stdout.flush()
-            else:
-                print(line, flush=True)
+            if _ACTIVE_PROGRESS is self:
+                _ACTIVE_PROGRESS = None
+        if self.owns_stream and not self.stream.closed:
+            self.stream.close()
 
 
 '''
@@ -209,23 +264,20 @@ def report_layer_complete(layer_idx, num_layers):
         source, "report_layer", "report_gptq_calib", layer_functions
     )
 
-    if "def _close_progress_line():" not in source:
-        marker = "\ndef report_layer("
-        close_function = '''
-
-def _close_progress_line():
-    global _TTY_PROGRESS_WIDTH
-    if sys.stdout.isatty() and _TTY_PROGRESS_WIDTH:
-        with _OUTPUT_LOCK:
-            sys.stdout.write("\\n")
-            sys.stdout.flush()
-            _TTY_PROGRESS_WIDTH = 0
+    close_helper = '''def _close_progress_line():
+    global _ACTIVE_PROGRESS
+    with _OUTPUT_LOCK:
+        progress = _ACTIVE_PROGRESS
+    if progress is not None and progress.interactive and not progress.finished:
+        progress.finish(status="INTERRUPTED")
 
 
 '''
+    if "def _close_progress_line():" not in source:
+        marker = "\ndef report_layer("
         if marker not in source:
             raise SystemExit("Could not locate the report_layer() insertion point.")
-        source = source.replace(marker, close_function + "def report_layer(", 1)
+        source = source.replace(marker, "\n" + close_helper + "def report_layer(", 1)
     return source
 
 
