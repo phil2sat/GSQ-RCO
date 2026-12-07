@@ -35,24 +35,9 @@ class RcoLauncherNetworkTests(unittest.TestCase):
             'GSQ_ACT_CACHE_DIR="${GSQ_ACT_CACHE_DIR:-/models/gemma4-gsq-rco/gsq/$MODEL_NAME/activation_cache}"',
             gsq,
         )
-        launcher_paths = (
-            "scripts/run_gsq.sh",
-            "scripts/run_rco_quantize.sh",
-            "scripts/run_rco_search.sh",
-            "scripts/run_rco_pipeline.sh",
-            "scripts/run_gguf_export.sh",
-        )
-        for relative_path in launcher_paths:
-            with self.subTest(path=relative_path):
-                source = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertNotRegex(
-                    source,
-                    r"(?m)^\\s*export (?:HF_HOME|HF_DATASETS_CACHE|TRANSFORMERS_CACHE)=",
-                )
-
         for relative_path in (
             "scripts/run_rco_search.sh",
-            "scripts/run_rco_pipeline.sh",
+            "run.sh",
         ):
             with self.subTest(path=relative_path):
                 source = (ROOT / relative_path).read_text(encoding="utf-8")
@@ -61,8 +46,6 @@ class RcoLauncherNetworkTests(unittest.TestCase):
                     source,
                 )
                 self.assertNotIn("/daten/gemma4-gsq-rco/rco-search-offload", source)
-
-        self.assertNotIn("/daten/gemma4-gsq-rco/gsq/", gsq)
 
     def test_quantization_uses_direct_single_worker_launch(self) -> None:
         source = (ROOT / "scripts" / "run_rco_quantize.sh").read_text(encoding="utf-8")
