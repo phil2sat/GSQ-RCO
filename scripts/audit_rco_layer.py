@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import subprocess
@@ -80,24 +81,60 @@ def parse_args() -> argparse.Namespace:
 
 
 class AuditProgress:
-    """Emit periodic, flushed progress and ETA while auditing large artifact sets."""
+    """Render a compact progress bar without flooding the run log."""
 
-    def __init__(self, total: int, interval_seconds: float = 10.0):
+    def __init__(self, total: int, interval_seconds: float = 5.0):
         self.total = total
         self.interval_seconds = interval_seconds
         self.started = time.monotonic()
         self.completed = 0
-        self.current = "initializing"
+        self.current = "preparing"
         self.last_reported = 0
-        self.report_step = max(1, total // 64)
         self.lock = threading.Lock()
         self.output_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+        self.finished = False
+        self.owns_stream = False
+        self.stream = self._open_progress_stream()
+        self.interactive = self.stream is not sys.stdout
+        self.report_step = max(1, total // (64 if self.interactive else 20))
+        self.terminal_width = self._terminal_width()
+
+    def _open_progress_stream(self):
+        """Prefer the controlling terminal so transient updates stay out of log files."""
+        if sys.stdout.isatty():
+            return sys.stdout
+        try:
+            stream = open("/dev/tty", "w", encoding="utf-8", buffering=1)
+            if os.isatty(stream.fileno()):
+                self.owns_stream = True
+                return stream
+            stream.close()
+        except OSError:
+            pass
+        return sys.stdout
+
+    def _terminal_width(self) -> int:
+        try:
+            return max(60, os.get_terminal_size(self.stream.fileno()).columns)
+        except (AttributeError, OSError):
+            return 120
+
+    @staticmethod
+    def _format_duration(seconds: float) -> str:
+        value = max(0, int(seconds))
+        hours, remainder = divmod(value, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        if hours:
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+        return f"{minutes:02d}:{seconds:02d}"
 
     def start(self) -> None:
-        self._emit("starting")
-        self.thread.start()
+        atexit.register(self._cleanup)
+        self._emit()
+        if self.interactive:
+            self.thread.start()
 
     def set_current(self, description: str) -> None:
         with self.lock:
@@ -114,40 +151,72 @@ class AuditProgress:
                 self.last_reported = self.completed
                 should_report = True
         if should_report:
-            self._emit("progress")
+            self._emit()
 
-    def _emit(self, label: str) -> None:
+    def _render(self, completed: int, current: str) -> str:
+        percentage = 100.0 * completed / self.total if self.total else 100.0
+        elapsed_seconds = max(time.monotonic() - self.started, 0.001)
+        rate = completed / elapsed_seconds
+        remaining = (
+            (self.total - completed) / rate
+            if completed and rate > 0
+            else 0.0
+        )
+        eta = self._format_duration(remaining) if completed else "--:--"
+        elapsed = self._format_duration(elapsed_seconds)
+
+        bar_width = 20
+        filled = min(bar_width, int(bar_width * percentage / 100.0))
+        bar = "█" * filled + "░" * (bar_width - filled)
+        count = f"{completed:,}/{self.total:,}"
+        timing = f"[{elapsed}<{eta}, {rate:.1f} pairs/s]"
+        prefix = f"RCO audit: {percentage:5.1f}%|{bar}| {count} {timing} "
+        available = max(0, self.terminal_width - len(prefix) - 1)
+        if len(current) > available:
+            current = current[: max(0, available - 1)] + "…"
+        return prefix + current
+
+    def _emit(self, final: bool = False) -> None:
         with self.lock:
             completed = self.completed
             current = self.current
-        elapsed = max(time.monotonic() - self.started, 0.001)
-        percentage = 100.0 * completed / self.total if self.total else 100.0
-        rate = completed / elapsed
-        if completed and rate > 0:
-            remaining = (self.total - completed) / rate
-            eta = f"{remaining:.0f}s"
-        else:
-            eta = "calculating"
-        # Keep the live progress display on one terminal line.
-        # A final newline is emitted only when the audit completes.
+        line = self._render(completed, current)
+
         with self.output_lock:
-            print(
-                f"\r[RCO AUDIT] {label}: {completed}/{self.total} "
-                f"({percentage:.1f}%) | {rate:.2f} pairs/s | "
-                f"elapsed={elapsed:.0f}s | ETA={eta} | current={current}",
-                end="\n" if label == "complete" else "",
-                flush=True,
-            )
+            if self.interactive:
+                # Erase the entire previous line before drawing the next frame.
+                self.stream.write("\r\x1b[2K" + line)
+                if final:
+                    self.stream.write("\n")
+                self.stream.flush()
+            else:
+                # Non-interactive runs keep clean, readable, rate-limited log entries.
+                print(f"[RCO AUDIT] {line}", file=self.stream, flush=True)
 
     def _heartbeat(self) -> None:
         while not self.stop_event.wait(self.interval_seconds):
-            self._emit("working")
+            self._emit()
 
     def finish(self) -> None:
         self.stop_event.set()
         if self.thread.is_alive():
             self.thread.join()
-        self._emit("complete")
+        with self.lock:
+            self.current = "PASS"
+        self._emit(final=True)
+        self.finished = True
+
+    def _cleanup(self) -> None:
+        self.stop_event.set()
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join()
+        if self.interactive and not self.finished:
+            with self.output_lock:
+                self.stream.write("\r\x1b[2K\n")
+                self.stream.flush()
+        if self.owns_stream:
+            self.stream.close()
+
 
 def main() -> int:
     _ensure_isolated_runtime()
