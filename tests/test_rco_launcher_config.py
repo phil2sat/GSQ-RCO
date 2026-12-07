@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LAUNCH_PATTERN = re.compile(r"\\btorchrun\\b|python\\s+-m\\s+torch\\.distributed\\.run")
+LAUNCH_PATTERN = re.compile(r"\btorchrun\b|python\s+-m\s+torch\.distributed\.run")
 
 
 class RcoLauncherNetworkTests(unittest.TestCase):
