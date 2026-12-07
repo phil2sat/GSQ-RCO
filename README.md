@@ -18,9 +18,36 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 | Hugging Face dataset cache | `/daten/huggingface` |
 | GGUF target size | `13750MiB` |
 | Runtime dtype | FP32 (GFX900 runtime baseline) |
-| RCO group size | 64 |
+| RCO FastOBQ input-column group size | 64 |
+| RCO calibration microbatch size | 8 sequences |
+| RCO expert activation cache limit | 8 GiB host RAM |
+| Minimum host memory available during capture | 6 GiB |
 
 All paths can be overridden with the environment variables used by the scripts.
+
+## Current run logging
+
+Every project shell entry point sources `scripts/runtime.sh`, which starts the shared live log at:
+
+```text
+/tmp/current_run.log
+```
+
+The first entry point truncates the previous log. Nested stages and child processes append to the same file; stdout and stderr are also forwarded to the invoking terminal. Each shell stage prints its script path, PID, parent PID, and the log path. RCO timing records include wall time, process CPU time, resident/high-water/swap memory, available host memory, and GPU allocated/reserved/peak memory.
+
+Monitor the active process:
+
+```bash
+tail -f /tmp/current_run.log
+```
+
+Filter RCO measurements:
+
+```bash
+grep '\\[RCO TIMING\\]' /tmp/current_run.log
+```
+
+Use Ctrl+C in the terminal running the pipeline to stop the active stage. The stage PID is printed in the log for process inspection and targeted termination. A standalone diagnostic or audit command must source `scripts/runtime.sh` before invoking Python so it uses the same log.
 
 ## Remote storage and data placement
 
@@ -142,6 +169,9 @@ For every remote task:
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
 - The RCO runner defaults now place candidate data and the final GGUF under `/server/models/gemma4-gsq-rco`; temporary build/export files and search offload remain on `/daten`.
+- On 2026-12-07, the RCO quantizer was changed to instantiate the model on the meta device and load only the embedding and active decoder block from indexed Safetensors shards. It no longer calls `from_pretrained()` to materialize the complete checkpoint in host RAM.
+- MoE calibration now captures routed expert activations in bounded host RAM during one calibration sweep per decoder block. It quantizes one expert at a time, shares the gate/up input Hessian, and combines gate/up weights into one FastOBQ pass.
+- The streamed implementation has not yet been hardware-qualified. The next layer-0 run must measure load, calibration, FastOBQ, replay, wall-clock, RAM/swap, and GPU memory before a new ETA is accepted.
 - The model-matched imatrix GGUF is available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` and is auto-selected by the GGUF export runner; C4-based matrix generation remains the fallback.
 - The GSQ layer-0 smoke test passed. No full 30-layer GSQ run has been validated.
 - Full RCO search performance, the final HF/GGUF export, and the 13,750 MiB final GGUF have not yet been validated.
@@ -209,7 +239,40 @@ Estimate full runtime from measured work rather than multiplying one arbitrary s
 
 **Current implementation boundary:** `GSQ_STEP_TIMING=1` provides step-phase timing and memory telemetry, but the repository does not yet produce a validated automatic whole-layer or whole-run ETA. The first hardware benchmark is required to establish the actual rate on the target WX 9100.
 
-## Hardware validation status (2026-12-06)
+## Hardware validation status (2026-12-07)
+
+### RCO layer-at-a-time loading and single-sweep MoE calibration
+
+The previous loader constructed the complete causal language model on the CPU before the RCO quantizer moved decoder blocks. The `cpu_offload_modules` option only offloaded blocks after construction; it did not prevent the full checkpoint from occupying host RAM. This did not meet the intended streaming design. The first run was stopped before quantization after the machine began swapping and did not qualify the RCO layer.
+
+The replacement implementation in `integration/rco_streaming.py`:
+
+1. Reads the local model configuration and constructs the model with parameters on the meta device.
+2. Uses `model.safetensors.index.json` to locate the shard containing each requested module.
+3. Loads only `model.language_model.embed_tokens` and decoder block 0 before input capture.
+4. Releases the embedding after first-block inputs and rotary/attention metadata are captured.
+5. Loads the next decoder block immediately before processing it and replaces the completed block with meta tensors after quantization and replay.
+6. Leaves unused decoder blocks, the tied output head, and unused model towers unmaterialized.
+
+The full checkpoint is not copied into host RAM. One active decoder block is resident on the GPU at a time. Safetensors tensors are read individually from their indexed shards; the implementation does not read an entire shard into a Python tensor dictionary.
+
+The expert calibration pass was also changed. Instead of replaying the whole block once for every expert group, the adapter traverses the calibration dataset once per block in configurable microbatches. Forward pre-hooks capture each routed expert's gate input and down-projection input in CPU RAM. Gate and up receive the same input rows, so the input tensors are stored once and their shared Hessian is built once. Gate/up weights are concatenated along the output dimension and quantized in one FastOBQ call; down projection is quantized separately. Only one expert's Hessians are held on the GPU while that expert is quantized. Zero-token experts continue through the audited RTN fallback.
+
+With 32,768 calibration tokens, sequence length 512, and top-k 8, there are 262,144 routed token rows across the 128 experts. For FP32 activations, the cache is expected to require approximately 2.75 GiB for the shared gate/up input rows and 0.6875 GiB for down inputs, approximately 3.44 GiB total before Python/container overhead. The default cache hard limit is 8 GiB. Capture also checks host `MemAvailable` and aborts when it falls below the configured 6 GiB reserve; it does not intentionally spill the cache to HDD swap.
+
+Default controls:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `RCO_CALIBRATION_BATCH_SIZE` | 8 | Number of calibration sequences processed per block forward |
+| `RCO_EXPERT_ACTIVATION_CACHE_MAX_GIB` | 8 | Hard upper bound for cached expert input activations |
+| `RCO_MIN_MEM_AVAILABLE_GIB` | 6 | Minimum host memory required during activation capture |
+| `RCO_MAX_LAYERS` | unset | Set to 1 for decoder-layer-0 qualification |
+| FastOBQ `--group_size` | 64 | Weight input-column group size; unrelated to calibration microbatch size |
+
+For 64 sequences at microbatch size 8, the layer calibration sweep uses eight block forwards, rather than sixteen separate expert-group sweeps of eight forwards each with the former group-size-8 implementation. The quantized-block replay also uses microbatches of eight. Each stage reports measured durations and memory telemetry to `/tmp/current_run.log`. These are algorithmic improvements, not measured speedup claims; the exact hardware timings must come from the next successful layer-0 run.
+
+### RCO FastOBQ production-parameter microbenchmark
 
 The following measurements were obtained on the target Radeon Pro WX 9100 using the isolated TheRock Axolotl environment:
 
@@ -241,7 +304,7 @@ The production-parameter benchmark completed with `PASS`:
 | Projected 3,840-expert quantization time | 9.517 hours |
 | Peak allocated GPU memory | 0.184 GiB |
 
-The 9.517-hour figure is a linear projection for the quantization work of 3,840 experts only. It excludes model loading, calibration-data preparation, storage I/O, RCO search, checkpoint materialization, GGUF conversion, importance-matrix generation, and final size-targeted quantization. It is not an end-to-end pipeline ETA.
+The 9.517-hour figure is the historical linear projection from the pre-optimization microbenchmark for 3,840 experts only. It excludes model loading, calibration-data preparation, storage I/O, RCO search, checkpoint materialization, GGUF conversion, importance-matrix generation, and final size-targeted quantization. It is not an end-to-end pipeline ETA and must not be reused as the ETA for the new streamed/fused implementation. The old 8.9224-second per-expert measurement corresponds to approximately 19.03 minutes for 128 experts in one layer before the newer gate/up fusion; this is a baseline calculation, not a measurement of the current code.
 
 The benchmark emitted non-fatal warnings for optional TorchAO CUDA/CUTLASS extension libraries that are not usable in this GFX900 environment. The production FastOBQ benchmark itself returned `PASS`.
 
