@@ -469,38 +469,59 @@ GSQ_RESUME=1 GSQ_RUN_ID=<run_id> bash scripts/run_gsq.sh
 
 The launcher maps these variables to the upstream `--resume` option. Resume is layer-granular: completed layers are replayed to reconstruct activations, while an interrupted layer is trained again. `GSQ_MAX_LAYERS=1` can be combined with resume. The default GSQ storage root is now `/server/models/gemma4-gsq-rco`; to resume an older run stored elsewhere, set `GSQ_CHECKPOINT_DIR` to its existing checkpoint root. Checkpoints are not moved or deleted by the launcher.
 
-## Combined GSQ-to-RCO layer-0 qualification
+## GSQ run modes
 
-Run the complete first-layer experiment with one command:
+GSQ and the optional GSQ-to-RCO experiment use one entry point: `scripts/run_gsq.sh`. The execution mode is controlled only through environment variables, following the same pattern as the RCO runners.
 
-```bash
-bash scripts/run_gsq_rco_layer0.sh
-```
-
-Resume the same experiment after an interruption, using the original GSQ run ID and the existing per-run RCO database:
+Run the normal full GSQ job:
 
 ```bash
-GSQ_RESUME=1 GSQ_RUN_ID=<run_id> RCO_RESUME=1 bash scripts/run_gsq_rco_layer0.sh
+bash scripts/run_gsq.sh
 ```
 
-The script performs four ordered stages:
+Run the requested layer-0 experiment, including the GSQ audit, GSQ-seeded RCO FastOBQ, RCO audit, and quality comparison:
 
-1. Run GSQ with the production configuration, stopping after decoder layer 0.
-2. Run `scripts/audit_gsq_layer.py`. It validates the packed dense MLP weights, all 128 experts and their gate/up/down projections, the required layer-state shards, quantization scales, and decompression. The report is written to the GSQ run's `audit/layer-000.json`.
-3. Dequantize the audited GSQ layer-0 tensors into a temporary Safetensors overlay and run RCO FastOBQ against that overlay. The original model remains unchanged. RCO therefore starts from the actual GSQ layer-0 weights, not the original FP32 weights. RCO still writes its own 3/4/5/8-bit candidates and QParams; it does not reuse GSQ's packed format as if it were an RCO database.
-4. Run the RCO artifact audit and write `gsq-rco-quality.json`.
+```bash
+GSQ_MAX_LAYERS=1 GSQ_RCO=1 bash scripts/run_gsq.sh
+```
 
-The default per-run output layout is:
+`GSQ_RCO=1` automatically enables the GSQ audit, limits both algorithms to decoder layer 0, builds the RCO input from the audited GSQ checkpoint, and writes the final comparison to `gsq-rco-quality.json`. No second GSQ/RCO orchestration script or manual audit command is required.
+
+The same entry point supports an audit-only GSQ run:
+
+```bash
+GSQ_AUDIT=1 bash scripts/run_gsq.sh
+```
+
+Resume an interrupted layer-0 GSQ-to-RCO experiment with the same GSQ run ID and RCO database:
+
+```bash
+GSQ_MAX_LAYERS=1 GSQ_RCO=1 GSQ_RESUME=1 GSQ_RUN_ID=<run_id> RCO_RESUME=1 bash scripts/run_gsq.sh
+```
+
+The relevant controls are:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `GSQ_MAX_LAYERS` | all | Limit GSQ to the first N decoder layers; 1 means layer 0 only. |
+| `GSQ_RESUME` | 0 | Resume the latest GSQ run, or the run selected by `GSQ_RUN_ID`. |
+| `GSQ_RUN_ID` | latest | Select a specific GSQ run when `GSQ_RESUME=1`. |
+| `GSQ_AUDIT` | 0 | Audit GSQ artifacts after the run. |
+| `GSQ_AUDIT_LAYER` | 0 | Select the layer for the GSQ artifact audit. |
+| `GSQ_RCO` | 0 | Continue automatically from GSQ through the RCO audit and quality comparison. |
+| `RCO_RESUME` | 0 | Resume RCO expert quantization for the same GSQ run. |
+| `RCO_SAVE_DIR` | per GSQ run | Override the RCO database root. |
+
+The combined mode currently targets layer 0 because the GSQ-to-RCO bridge and quality capture are implemented for that decoder layer. It uses the official GSQ C4 dataset loader and the RCO C4 calibration path.
+
+The combined run produces these artifacts:
 
 ```text
 /server/models/gemma4-gsq-rco/
 ├── gsq/<model>/checkpoints/<run_id>/
-│   ├── progress.json
-│   ├── *.safetensors
 │   └── audit/layer-000.json
 ├── gsq-rco-input/<run_id>/<model>/
 │   ├── model.safetensors.index.json
-│   ├── gsq-layer-000-weights.safetensors
 │   └── gsq-rco-input.json
 └── rco-gsq/<run_id>/<model>/4bit/
     ├── rco-resume.json
@@ -509,37 +530,11 @@ The default per-run output layout is:
     └── gsq-rco-quality.json
 ```
 
-The overlay reuses the original checkpoint shards through symlinks and overrides the audited layer-0 dense MLP, fused expert weights, and remaining layer-state tensors saved by GSQ. The bridge checks every replacement shape against the original checkpoint. The audit hashes all consumed GSQ shards, and the bridge rejects any source shard that changed after the audit. Its manifest records the GSQ run, audit report, model metadata, source hashes, and overridden tensor names. An existing overlay is reused only when its manifest matches exactly.
+The GSQ audit verifies packed dense MLP weights, all 128 experts and their gate/up/down projections, the required layer-state shards, quantization scales, and decompression. It hashes the source shards; the bridge rejects any checkpoint that changed after the audit.
 
-The RCO stage writes 3/4/5/8-bit candidates and QParams, with the 4-bit candidate restored for the measured decoder-layer replay. The quality report compares three layer-output paths on identical C4 calibration inputs and identical layer inputs: original FP32 versus GSQ, GSQ/RCO versus GSQ, and GSQ/RCO versus original FP32. It records the RCO calibration bitwidth and candidate bitwidths, plus MSE, RMSE, relative L2 error, cosine similarity, maximum absolute error, and relative-L2 improvement. Lower relative L2 versus FP32 is better. This is a layer-0 reconstruction comparison, not a held-out perplexity benchmark or a full-model quality result. A lower error is evidence about this layer and calibration set only; it does not guarantee better end-to-end model quality.
+The bridge dequantizes the audited GSQ layer into an RCO-compatible Safetensors overlay. It reuses original checkpoint shards through symlinks and overrides the audited layer-0 dense MLP, fused expert weights, and remaining layer-state tensors. RCO therefore starts from the actual GSQ layer-0 weights, not the original FP32 weights. RCO writes its own 3/4/5/8-bit candidates and QParams; GSQ packed weights are not mislabeled as RCO candidates.
 
-To run the stages separately, first run and audit GSQ:
-
-```bash
-GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
-python scripts/audit_gsq_layer.py \
-  --run-dir <gsq-run-directory> \
-  --layer 0 --experts 128 --group-size 64 --bits 4
-```
-
-Then run RCO using that audited checkpoint and compare the audit reports:
-
-```bash
-RCO_INPUT_GSQ=1 RCO_GSQ_RUN_DIR=<gsq-run-directory> RCO_MAX_LAYERS=1 \
-bash scripts/run_rco_quantize.sh
-
-python scripts/audit_rco_layer.py \
-  --database <rco-save-root>/<model>/4bit \
-  --report <rco-save-root>/<model>/4bit/rtn-fallback-report.json \
-  --layer 0 --experts 128 --group-size 64 --bitwidths 3 4 5 8
-
-python scripts/compare_gsq_rco_layer.py \
-  --gsq-audit <gsq-run-directory>/audit/layer-000.json \
-  --rco-audit <rco-save-root>/<model>/4bit/audit/layer-000.json \
-  --output <rco-save-root>/<model>/4bit/gsq-rco-quality.json
-```
-
-For reproducibility, the GSQ run ID is part of the default RCO output root. A new GSQ run therefore does not collide with a previous GSQ-seeded RCO database. Set `RCO_SAVE_DIR` explicitly to choose another output root. Use `RCO_RESUME=1` only with the same GSQ run, overlay, and quantization settings.
+The quality report compares three layer-output paths on identical C4 calibration inputs and identical layer inputs: original FP32 versus GSQ, GSQ/RCO versus GSQ, and GSQ/RCO versus original FP32. It records the RCO calibration bitwidth and candidate bitwidths, plus MSE, RMSE, relative L2 error, cosine similarity, maximum absolute error, and relative-L2 improvement. Lower relative L2 versus FP32 is better. This is a layer-0 reconstruction comparison, not a held-out perplexity benchmark or a full-model quality result. A lower error is evidence about this layer and calibration set only; it does not guarantee better end-to-end model quality.
 
 ## RCO to GGUF run
 
