@@ -1,8 +1,33 @@
-"""Idempotent FP32 runtime patches for the pinned upstream GSQ checkout."""
+"""Idempotent, dtype-selectable runtime patches for the pinned upstream GSQ checkout."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+
+
+_GSQ_DTYPE_ALIASES = {
+    "fp32": "float32",
+    "float32": "float32",
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "fp16": "float16",
+    "float16": "float16",
+}
+
+
+def normalize_gsq_dtype(value: str) -> str:
+    """Return the PyTorch dtype name for a supported GSQ precision alias."""
+    normalized = str(value).strip().lower()
+    try:
+        return _GSQ_DTYPE_ALIASES[normalized]
+    except KeyError:
+        raise ValueError(
+            "GSQ_DTYPE must be one of fp32, bf16, or fp16; "
+            f"got {value!r}"
+        ) from None
+
+
 
 
 def _replace_once(source: str, old: str, new: str, label: str) -> str:
@@ -56,6 +81,42 @@ def patch_config_defaults(source: str) -> str:
     return source
 
 
+def patch_config_dtype_env(source: str) -> str:
+    """Override model and Gumbel-logit dtype from GSQ_DTYPE after YAML parsing."""
+    if 'raw_dtype = os.environ.get("GSQ_DTYPE"' in source:
+        return source
+
+    marker = "def _apply_env_overrides(cfg):\n"
+    start = source.find(marker)
+    end = source.find("\ndef load_config(", start)
+    if start < 0 or end < 0:
+        raise RuntimeError("Could not locate _apply_env_overrides() in GSQ config.py")
+
+    function = source[start:end].rstrip()
+    function += '''
+
+    raw_dtype = os.environ.get("GSQ_DTYPE", "fp32").strip().lower()
+    dtype_map = {
+        "fp32": "float32",
+        "float32": "float32",
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "fp16": "float16",
+        "float16": "float16",
+    }
+    try:
+        selected_dtype = dtype_map[raw_dtype]
+    except KeyError:
+        raise ValueError(
+            "GSQ_DTYPE must be one of fp32, bf16, or fp16; "
+            f"got {raw_dtype!r}"
+        ) from None
+    cfg.model.dtype = selected_dtype
+    cfg.quantization.logits_dtype = selected_dtype
+'''
+    return source[:start] + function + "\n\n" + source[end + 1:]
+
+
 def patch_base_loading(source: str) -> str:
     source = _replace_once(
         source,
@@ -74,14 +135,52 @@ def patch_base_loading(source: str) -> str:
 
 
 def patch_router_cache(source: str) -> str:
-    old = "weight_dtype=torch.bfloat16"
-    new = "weight_dtype=torch.float32"
-    count = source.count(old)
-    if count == 0 and source.count(new) == 2:
+    """Select the router-cache dtype from GSQ_DTYPE instead of hard-coding FP32."""
+    helper = '''
+
+
+def _gsq_runtime_dtype():
+    value = os.environ.get("GSQ_DTYPE", "fp32").strip().lower()
+    dtype_map = {
+        "fp32": torch.float32,
+        "float32": torch.float32,
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+    }
+    try:
+        return dtype_map[value]
+    except KeyError:
+        raise ValueError(
+            "GSQ_DTYPE must be one of fp32, bf16, or fp16; "
+            f"got {value!r}"
+        ) from None
+'''
+    if "def _gsq_runtime_dtype():" not in source:
+        if "import torch\n" not in source:
+            raise RuntimeError("Could not locate torch import in router_cache.py")
+        import_os = "" if "import os\n" in source else "import os\n"
+        source = source.replace(
+            "import torch\n",
+            "import torch\n" + import_os + helper + "\n",
+            1,
+        )
+    elif "import os\n" not in source:
+        source = source.replace("import torch\n", "import torch\nimport os\n", 1)
+
+    pattern = re.compile(
+        r"weight_dtype\s*=\s*torch\.(?:bfloat16|float16|float32)"
+    )
+    source, count = pattern.subn("weight_dtype=_gsq_runtime_dtype()", source)
+    if count == 0 and source.count("weight_dtype=_gsq_runtime_dtype()") == 2:
         return source
     if count != 2:
-        raise RuntimeError(f"Expected two BF16 router-cache defaults, found {count}")
-    return source.replace(old, new)
+        raise RuntimeError(
+            "Expected two router-cache weight_dtype defaults; "
+            f"replaced {count}"
+        )
+    return source
 
 
 def patch_step_timing_base(source: str) -> str:
@@ -627,6 +726,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
     targets = (
         (root / "main.py", patch_activation_cache),
         (root / "src" / "config.py", patch_config_defaults),
+        (root / "src" / "config.py", patch_config_dtype_env),
         (root / "src" / "models" / "base.py", patch_base_loading),
         (root / "src" / "models" / "base.py", patch_step_timing_base),
         (root / "src" / "moe" / "router_cache.py", patch_router_cache),

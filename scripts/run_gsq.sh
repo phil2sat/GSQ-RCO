@@ -7,6 +7,20 @@ gsq_rco_log_stage "${BASH_SOURCE[0]}"
 
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_NAME="$(basename "$MODEL")"
+
+# Normalize and validate the model, Gumbel-logit, and router-cache precision.
+GSQ_DTYPE="${GSQ_DTYPE:-fp32}"
+GSQ_DTYPE="$(printf '%s' "$GSQ_DTYPE" | tr '[:upper:]' '[:lower:]')"
+case "$GSQ_DTYPE" in
+  fp32|float32) GSQ_DTYPE="fp32" ;;
+  bf16|bfloat16) GSQ_DTYPE="bf16" ;;
+  fp16|float16) GSQ_DTYPE="fp16" ;;
+  *)
+    echo "GSQ_DTYPE must be one of fp32, bf16, or fp16; got: $GSQ_DTYPE" >&2
+    exit 2
+    ;;
+esac
+export GSQ_DTYPE
 GSQ="$ROOT/vendor/GSQ"
 
 # Keep GSQ checkpoints beside the RCO databases on the same storage root.
@@ -106,6 +120,7 @@ if [[ "$GSQ_RESUME" == "1" ]]; then
 fi
 
 printf '[GSQ] model=%s\n' "$MODEL"
+printf '[GSQ] dtype=%s\n' "$GSQ_DTYPE"
 printf '[GSQ] checkpoint_dir=%s\n' "$GSQ_CHECKPOINT_DIR"
 printf '[GSQ] max_layers=%s resume=%s audit=%s rco=%s\n' "${GSQ_MAX_LAYERS:-all}" "$GSQ_RESUME" "$GSQ_AUDIT" "$GSQ_RCO"
 

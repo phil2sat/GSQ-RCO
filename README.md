@@ -224,9 +224,19 @@ The base TheRock repository and its active branch are part of the reproducibilit
 
 ## FP32 runtime choice and runtime estimation
 
-FP32 is the deliberate GFX900 quantization runtime baseline in this integration. The current GSQ FP32 patch changes the model and Gumbel-logit defaults to FP32, restores floating checkpoint tensors into the configured dtype, keeps router-cache tensors in FP32, and converts RCO search deltas to FP32. It also adds optional GSQ step-level timing.
+FP32 is the default GFX900 quantization runtime baseline in this integration. The GSQ runtime precision is selectable with `GSQ_DTYPE`; the selected dtype is applied consistently to model weights, Gumbel logits, router-cache weights, and floating checkpoint restoration. RCO search deltas retain their separate FP32 implementation.
 
-This is a throughput/runtime decision for the current WX 9100 workflow: the previous BF16 path was not the fastest practical path for the relevant quantization kernels on this GFX900 stack. The purpose of the FP32 change is to reduce end-to-end wall time and obtain an early, measured runtime estimate before committing to all 30 decoder layers. FP32 is not claimed to be universally faster for every operation; the first-layer benchmark must confirm the actual performance of this exact model, kernel dispatch, sequence length, and runtime build.
+Set the precision on the GSQ runner:
+
+```bash
+GSQ_DTYPE=bf16 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
+GSQ_DTYPE=fp16 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
+GSQ_DTYPE=fp32 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
+```
+
+Accepted values are `fp32` / `float32`, `bf16` / `bfloat16`, and `fp16` / `float16`. The default is `fp32` when the variable is omitted. The runner prints the normalized selection before launching GSQ. This setting does not change `data.num_samples`, GSQ/GPTQ bitwidths, group size, or RCO's explicit FP32 quantization path. FP16 support is wired through the dtype selection but still requires numerical and performance qualification on the target GFX900 device.
+
+GSQ step-level timing is independently optional. It is disabled by default; enable it with `GSQ_STEP_TIMING=1`. Its instrumentation adds synchronization overhead and should not be enabled when measuring normal throughput.
 
 Enable the existing GSQ step instrumentation with:
 
