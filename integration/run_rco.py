@@ -98,27 +98,70 @@ def _patch_grouping(grouping_module) -> None:
 
 
 def patch_rco_quantizer_source(source: str) -> str:
-    """Resolve Gemma 4 text-model context before reading its position limit."""
-    old = (
-        "    args.calibration_sequence_length = args.calibration_sequence_length or "
-        "model.config.max_position_embeddings\n"
+    """Patch upstream RCO to use streamed Gemma 4 weights and timed data loading."""
+    old_loader = (
+        "    model = AutoModelForCausalLM.from_pretrained(\n"
+        "        args.model_name_or_path,\n"
+        "        trust_remote_code=True,\n"
+        "        torch_dtype=args.dtype,\n"
+        "        low_cpu_mem_usage=args.low_cpu_mem_usage,\n"
+        "        attn_implementation=args.attn_implementation,\n"
+        "    )\n"
     )
-    new = (
+    new_loader = (
+        "    from integration.rco_streaming import load_gemma4_streamed_model\n"
+        "    model = load_gemma4_streamed_model(\n"
+        "        args.model_name_or_path, dtype=args.dtype, device=device\n"
+        "    )\n"
+    )
+    if new_loader not in source:
+        if old_loader not in source:
+            raise SystemExit(
+                "Unsupported upstream RCO run_quantize.py: could not locate "
+                "the full-model loader anchor for Gemma 4 streaming."
+            )
+        source = source.replace(old_loader, new_loader, 1)
+
+    old_tokenizer = (
+        "    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)\n"
+        "    # Load calibration data\n"
         "    text_config = getattr(model.config, \"text_config\", None)\n"
         "    if text_config is None:\n"
         "        text_config = model.config\n"
-        "    args.calibration_sequence_length = args.calibration_sequence_length or "
-        "text_config.max_position_embeddings\n"
+        "    args.calibration_sequence_length = args.calibration_sequence_length or text_config.max_position_embeddings\n"
+        "    calibration_data = get_data(\n"
+        "        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True\n"
+        "    )\n"
     )
-    if new in source:
-        return source
-    if old not in source:
-        raise SystemExit(
-            "Unsupported upstream RCO run_quantize.py: could not locate the "
-            "Gemma 4 max-position-length compatibility anchor."
-        )
-    return source.replace(old, new, 1)
+    new_tokenizer = (
+        "    from integration.rco_streaming import log_rco_timing\n"
+        "    stage_wall = time.perf_counter()\n"
+        "    stage_cpu = time.process_time()\n"
+        "    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)\n"
+        "    log_rco_timing(\"tokenizer_load\", stage_wall, stage_cpu, device=device)\n"
+        "    # Load calibration data\n"
+        "    text_config = getattr(model.config, \"text_config\", None)\n"
+        "    if text_config is None:\n"
+        "        text_config = model.config\n"
+        "    args.calibration_sequence_length = args.calibration_sequence_length or text_config.max_position_embeddings\n"
+        "    stage_wall = time.perf_counter()\n"
+        "    stage_cpu = time.process_time()\n"
+        "    calibration_data = get_data(\n"
+        "        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True\n"
+        "    )\n"
+        "    log_rco_timing(\"calibration_data_load\", stage_wall, stage_cpu, device=device, details=f\"sequences={len(calibration_data)} tokens={args.calibration_tokens} sequence_length={args.calibration_sequence_length}\")\n"
+        "    stage_wall = time.perf_counter()\n"
+        "    stage_cpu = time.process_time()\n"
+    )
+    if new_tokenizer not in source:
+        if old_tokenizer not in source:
+            raise SystemExit(
+                "Unsupported upstream RCO run_quantize.py: could not locate "
+                "the tokenizer/calibration-data timing anchors."
+            )
+        source = source.replace(old_tokenizer, new_tokenizer, 1)
 
+    return source
 
 def main() -> int:
     parser = argparse.ArgumentParser(add_help=False)
