@@ -276,8 +276,19 @@ def build_overlay(
             for expert in range(experts)
         ]
     )
+    audited_hashes = audit.get("source_sha256")
+    if not isinstance(audited_hashes, dict):
+        raise RuntimeError(
+            "GSQ audit report does not include checkpoint hashes. Re-run the GSQ audit."
+        )
     for path in gsq_files:
-        source_hashes[str(path.name)] = _sha256(path)
+        current_hash = _sha256(path)
+        if audited_hashes.get(path.name) != current_hash:
+            raise RuntimeError(
+                f"GSQ checkpoint changed after its audit: {path.name}. "
+                "Re-run scripts/audit_gsq_layer.py before RCO."
+            )
+        source_hashes[str(path.name)] = current_hash
 
     manifest_path = output_dir / "gsq-rco-input.json"
     expected_manifest = {
