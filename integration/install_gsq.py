@@ -124,31 +124,34 @@ class LiveProgress:
         pct = _pct(active_completed, self.total)
         rate = completed / elapsed if elapsed > 0 and completed > 0 else None
         eta = (
-            (self.total - completed) / rate
+            (self.total - active_completed) / rate
             if rate is not None and rate > 0 and not complete
             else (0.0 if complete and completed >= self.total else None)
         )
-        width = 24
+        width = 20
         filled = min(width, int(width * pct / 100.0))
         bar = "█" * filled + "░" * (width - filled)
-        rate_text = f"{rate:.2f} {self.unit}/s" if rate is not None else f"-- {self.unit}/s"
+        rate_unit = "step/s" if self.unit == "steps" else "batch/s"
+        rate_text = f"{rate:.2f} {rate_unit}" if rate is not None else f"-- {rate_unit}"
         eta_text = _fmt_time(eta)
         if complete:
             activity = status if completed >= self.total else "INCOMPLETE"
+        elif completed >= self.total:
+            activity = "Finalizing phase"
         else:
-            active_item = min(completed + 1, self.total)
+            active_item = completed + 1
             singular_unit = {"steps": "Step", "batches": "Batch"}.get(
                 self.unit, self.unit.rstrip("s").capitalize()
             )
             activity = (
-                f"{singular_unit} {active_item} running "
+                f"{singular_unit} {active_item} +"
                 f"{_fmt_time(now - last_update_at)}"
             )
         detail_text = f" | {detail}" if detail else ""
         line = (
-            f"  [GSQ] {self.label} | {bar} {pct:5.1f}% "
+            f"  [GSQ] {self.label} | {bar} {pct:4.1f}% "
             f"{active_completed:,}/{self.total:,} | {rate_text} "
-            f"| elapsed {_fmt_time(elapsed)} | ETA {eta_text} "
+            f"| t={_fmt_time(elapsed)} | ETA={eta_text} "
             f"| {activity}{detail_text}"
         )
 
@@ -292,6 +295,18 @@ def patch_gsq_trainer_progress(source: str) -> str:
     """Track validation batches and optimizer steps while expensive work is running."""
     source = "\n".join(line.rstrip() for line in source.splitlines()) + "\n"
 
+    layer_label_marker = "        step = 0"
+    layer_label = """        layer_progress_label = (
+            f"L{layer_idx + 1}/{num_layers}"
+            if layer_idx is not None and num_layers is not None
+            else str(layer_name)
+        )
+"""
+    if layer_label not in source:
+        if layer_label_marker not in source:
+            raise SystemExit("Could not locate the upstream trainer step initialization.")
+        source = source.replace(layer_label_marker, layer_label + layer_label_marker, 1)
+
     old_import = "from src.utils.progress_reporter import report_gumbel_epoch, report_gumbel_step, report_pipeline"
     new_import = "from src.utils.progress_reporter import LiveProgress, report_gumbel_epoch, report_pipeline"
     if new_import not in source:
@@ -320,7 +335,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
         initial_validation = '''                num_batches = (val_all['input'].shape[0] + batch_size - 1) // batch_size
                 validation_progress = (
                     LiveProgress(
-                        f"Layer {layer_name} | Initial validation",
+                        f"{layer_progress_label} Initial validation",
                         num_batches,
                         unit="batches",
                         report_interval=1,
@@ -366,7 +381,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
             epoch_start = time.time()
             training_progress = (
                 LiveProgress(
-                    f"Layer {layer_name} | Gumbel epoch {epoch + 1}/{num_epochs}",
+                    f"{layer_progress_label} Gumbel E{epoch + 1}/{num_epochs}",
                     steps_per_epoch,
                     unit="steps",
                     report_interval=step_report_interval,
@@ -410,7 +425,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
                 training_progress.close()
             validation_progress = (
                 LiveProgress(
-                    f"Layer {layer_name} | Validation epoch {epoch + 1}/{num_epochs}",
+                    f"{layer_progress_label} Validation E{epoch + 1}/{num_epochs}",
                     num_batches,
                     unit="batches",
                     report_interval=1,
