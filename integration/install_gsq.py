@@ -226,10 +226,10 @@ class LiveProgress:
 '''
     if "class LiveProgress:" in source:
         legacy_pattern = re.compile(
-            r"(?ms)^class LiveProgress:.*?(?=^def _close_progress_line\\(\\):)"
+            r"(?ms)^class LiveProgress:.*?(?=^def _close_progress_line\(\):)"
         )
         source, replaced = legacy_pattern.subn(
-            live_progress.strip() + "\\n\\n",
+            live_progress.strip() + "\n\n",
             source,
             count=1,
         )
