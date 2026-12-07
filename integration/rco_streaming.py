@@ -150,14 +150,20 @@ class Gemma4SafetensorsStream:
                     )
                     del source_tensor
 
-        incompatible = self.model.load_state_dict(tensors, strict=False, assign=True)
+        module = self.model.get_submodule(module_key)
+        local_tensors = {
+            name[len(prefix):]: tensor
+            for name, tensor in tensors.items()
+        }
+        incompatible = module.load_state_dict(
+            local_tensors, strict=False, assign=True
+        )
         if incompatible.unexpected_keys:
             raise RuntimeError(
                 f"Unexpected checkpoint tensors for {module_key}: "
                 + ", ".join(incompatible.unexpected_keys[:8])
             )
 
-        module = self.model.get_submodule(module_key)
         meta_parameters = [
             name for name, parameter in module.named_parameters() if parameter.is_meta
         ]
