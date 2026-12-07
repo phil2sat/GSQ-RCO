@@ -85,6 +85,15 @@ def compare(gsq_audit: dict, rco_audit: dict) -> dict:
             if value is None or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise RuntimeError(f"Invalid quality metric {name}.{field}: {value!r}")
 
+    calibration_bits = int(quality.get("rco_calibration_bitwidth", -1))
+    candidate_bits = [
+        int(bits) for bits in quality.get("rco_candidate_bitwidths", [])
+    ]
+    if calibration_bits < 1 or calibration_bits not in candidate_bits:
+        raise RuntimeError(
+            "RCO quality report is missing a valid calibration bitwidth/candidate list."
+        )
+
     gsq_relative = float(quality["gsq_vs_fp32"]["relative_l2"])
     hybrid_relative = float(quality["gsq_rco_vs_fp32"]["relative_l2"])
     improvement_percent = (
@@ -99,6 +108,8 @@ def compare(gsq_audit: dict, rco_audit: dict) -> dict:
         "decoder_layer": quality_layer,
         "gsq_run_id": quality_run_id or gsq_audit_run_id,
         "samples": int(quality["samples"]),
+        "rco_calibration_bitwidth": calibration_bits,
+        "rco_candidate_bitwidths": candidate_bits,
         "evaluation_protocol": quality["evaluation_protocol"],
         "metrics": {
             "gsq_vs_fp32": quality["gsq_vs_fp32"],
