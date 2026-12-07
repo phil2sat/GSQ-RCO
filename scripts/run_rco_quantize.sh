@@ -27,6 +27,7 @@ if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
     echo "RCO_INPUT_GSQ=1 currently requires RCO_MAX_LAYERS=1." >&2
     exit 2
   fi
+  export RCO_MAX_LAYERS
   export RCO_GSQ_INPUT=1
   export RCO_GSQ_BASE_MODEL="$BASE_MODEL"
 
