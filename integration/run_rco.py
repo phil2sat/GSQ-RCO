@@ -159,13 +159,27 @@ def patch_rco_quantizer_source(source: str) -> str:
         "    )\n"
         "    log_rco_timing(\"calibration_data_load\", stage_wall, stage_cpu, device=device, details=f\"sequences={len(calibration_data)} tokens={args.calibration_tokens} sequence_length={args.calibration_sequence_length}\")\n"
     )
+    old_tokenizer_previously_patched = (
+        "    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)\n"
+        "    # Load calibration data\n"
+        "    text_config = getattr(model.config, \"text_config\", None)\n"
+        "    if text_config is None:\n"
+        "        text_config = model.config\n"
+        "    args.calibration_sequence_length = args.calibration_sequence_length or text_config.max_position_embeddings\n"
+        "    calibration_data = get_data(\n"
+        "        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True\n"
+        "    )\n"
+    )
     if new_tokenizer not in source:
-        if old_tokenizer not in source:
+        if old_tokenizer in source:
+            source = source.replace(old_tokenizer, new_tokenizer, 1)
+        elif old_tokenizer_previously_patched in source:
+            source = source.replace(old_tokenizer_previously_patched, new_tokenizer, 1)
+        else:
             raise SystemExit(
                 "Unsupported upstream RCO run_quantize.py: could not locate "
                 "the tokenizer/calibration-data timing anchors."
             )
-        source = source.replace(old_tokenizer, new_tokenizer, 1)
 
     old_prepare = (
         "    # Take slice (if running on multiple workers)\n"
