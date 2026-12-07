@@ -20,6 +20,8 @@ jobs:
           for script in scripts/*.sh; do
             bash -n "$script"
           done
+      - name: Validate GSQ runtime patches and live progress
+        run: python -m unittest discover -s tests -p 'test_install_gsq.py'
       - name: Validate RCO distributed network binding
         run: python -m unittest discover -s tests -p 'test_rco_launcher_config.py'
       - name: Validate GSQ/RCO quality comparison
