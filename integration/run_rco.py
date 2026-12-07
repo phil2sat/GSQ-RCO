@@ -134,7 +134,7 @@ def patch_rco_quantizer_source(source: str) -> str:
     new_dist_init = (
         '        dist.init_process_group(\n'
         '            backend="nccl",\n'
-        '            init_method=f"tcp://127.0.0.1:{os.environ[\\"MASTER_PORT\\"]}",\n'
+        '            init_method="tcp://127.0.0.1:" + os.environ["MASTER_PORT"],\n'
         '            rank=int(os.environ["RANK"]),\n'
         '            world_size=int(os.environ["WORLD_SIZE"]),\n'
         '        )\n'
