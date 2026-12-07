@@ -72,6 +72,8 @@ class ZeroTokenRTNIntegrationTests(unittest.TestCase):
         quantizer._rtn_fallback_records = []
         quantizer._rtn_started_at = datetime.now(timezone.utc)
         quantizer._rtn_started_clock = time.perf_counter()
+        quantizer._rtn_replay_records = []
+        quantizer._rtn_max_layers = 1
 
         with tempfile.TemporaryDirectory(prefix="gsqrco-rtn-test-") as temp_dir:
             quantizer.save_dir = temp_dir
@@ -134,6 +136,9 @@ class ZeroTokenRTNIntegrationTests(unittest.TestCase):
             self.assertEqual(report["summary"]["fallback_modules"], 1)
             self.assertEqual(report["summary"]["fallback_experts"], 1)
             self.assertEqual(report["summary"]["zero_token_modules"], 1)
+            self.assertEqual(report["run_scope"]["decoder_layer_limit"], 1)
+            self.assertEqual(report["run_scope"]["decoder_layers_replayed"], [])
+            self.assertEqual(report["replay_validation"], [])
             self.assertEqual(report["fallbacks"][0]["bitwidths"], list(self.bitwidths))
             self.assertEqual(report["fallbacks"][0]["calibration_tokens"], 0)
 

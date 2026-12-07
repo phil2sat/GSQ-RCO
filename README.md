@@ -380,6 +380,32 @@ bash scripts/run_gguf_export.sh
 
 Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO database, HF output checkpoint, and generated GGUF files. Use it only when a complete rebuild is intended. Set `LLAMA_CPP_ROOT` only if llama.cpp is not at `/models/llama.cpp`.
 
+## Real Gemma 4 MoE layer qualification
+
+Before a full 30-layer run, qualify one real decoder layer with the same production model, calibration loader, FastOBQ parameters, quantization bitwidths, and target GPU. `RCO_MAX_LAYERS=1` limits the adapter to decoder layer 0 while preserving the original model module list for calibration capture and replay. It does not reduce the 128 experts or the three expert projections.
+
+The first-layer validation writes to a separate database root. Do not point this smoke test at the production database, and do not set `FORCE=1`:
+
+```bash
+RCO_MAX_LAYERS=1 \
+RCO_SAVE_DIR=/server/models/gemma4-gsq-rco/rco-layer0-validation \
+RCO_CALIBRATION_TOKENS=32768 \
+RCO_SEQUENCE_LENGTH=512 \
+bash scripts/run_rco_quantize.sh
+
+source scripts/runtime.sh
+python scripts/audit_rco_layer.py \
+  --database /server/models/gemma4-gsq-rco/rco-layer0-validation/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit \
+  --report /server/models/gemma4-gsq-rco/rco-layer0-validation/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit/rtn-fallback-report.json \
+  --layer 0 --experts 128 --group-size 64 --bitwidths 3 4 5 8
+```
+
+A successful qualification requires all 384 expert projections (128 experts times gate/up/down) to have all four bitwidth candidates and qparams sidecars: 1,536 candidate files plus 1,536 qparams files. The audit checks exact tensor dimensions, group counts, bitwidth metadata, symmetric per-channel settings, finite/positive scales, code ranges, and exact candidate reconstruction from qparams. It also checks that the RTN report only references modules in the audited layer.
+
+During quantization, the adapter replays each calibration sample through the now-quantized decoder layer. Every replay must return a tensor with the same hidden-state shape and only finite values. The report records each replay's decoder layer, sample index, output shape, dtype, and finite-value check. This validates the quantized layer's forward path; it is not a quality/perplexity evaluation.
+
+The first-layer qualification is not complete until the command exits successfully and the audit prints `status: PASS`. Preserve the database and log for the subsequent RCO Search smoke test. The next qualification stages are Search, assignment validation, HF checkpoint materialization, GGUF export, and actual GGUF inference.
+
 ## RCO zero-token RTN fallback
 
 Gemma 4 routes only a subset of tokens to each MoE expert. A projection can therefore receive no calibration activations even when the calibration dataset is non-empty. RCO FastOBQ requires a Hessian and cannot quantize such a projection. The Gemma 4 adapter now handles this case explicitly:

@@ -430,6 +430,15 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "bitwidths": [int(bits) for bits in bitwidth_options],
                 "calibration_bitwidth": int(calibration_bitwidth),
             },
+            "run_scope": {
+                "decoder_layer_limit": getattr(self, "_rtn_max_layers", None),
+                "decoder_layers_replayed": sorted({
+                    item["decoder_layer"]
+                    for item in getattr(self, "_rtn_replay_records", [])
+                }),
+                "replay_samples": len(getattr(self, "_rtn_replay_records", [])),
+            },
+            "replay_validation": getattr(self, "_rtn_replay_records", []),
             "summary": {
                 "fallback_modules": len(records),
                 "fallback_experts": len({
@@ -464,6 +473,27 @@ class Gemma4Quantizer(UpstreamQuantizer):
         self._rtn_started_clock = time.perf_counter()
 
         blocks = self._get_submodule(self.block_modules)
+        max_layers_value = os.environ.get("RCO_MAX_LAYERS")
+        max_layers = None
+        if max_layers_value is not None:
+            try:
+                max_layers = int(max_layers_value)
+            except ValueError as error:
+                raise ValueError(
+                    f"RCO_MAX_LAYERS must be a positive integer, got {max_layers_value!r}."
+                ) from error
+            if max_layers < 1 or max_layers > len(blocks):
+                raise ValueError(
+                    f"RCO_MAX_LAYERS must be between 1 and {len(blocks)}, got {max_layers}."
+                )
+        self._rtn_max_layers = max_layers
+        self._rtn_replay_records = []
+        if max_layers is not None:
+            print(
+                f"[RCO] Limiting quantization to the first {max_layers} decoder layer(s).",
+                flush=True,
+            )
+
         language_model = self._language_model()
         pre_block_names = list(self.pre_block_modules)
         pre_block_names.append("model.language_model.rotary_emb")
@@ -563,6 +593,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
 
         shared_states = [{} for _ in input_args]
         for block_id, block in enumerate(blocks):
+            if self._rtn_max_layers is not None and block_id >= self._rtn_max_layers:
+                break
             if self.verbose:
                 from quant import dist_utils
                 dist_utils.print_on_main(
@@ -644,11 +676,36 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     block_id, metadata[sample_idx], shared_states[sample_idx]
                 )
                 device_kwargs = to(layer_kwargs, device=device)
+                input_hidden_states = args[0] if args else None
                 output = block(*to(args, device=device), **device_kwargs)
                 shared_states[sample_idx] = self._copy_shared_state_to_cpu(
                     device_kwargs["shared_kv_states"]
                 )
                 output = maybe_first_element(output)
+                if not isinstance(output, torch.Tensor):
+                    raise RuntimeError(
+                        f"Decoder layer {block_id} replay did not return a tensor."
+                    )
+                if input_hidden_states is None or tuple(output.shape) != tuple(input_hidden_states.shape):
+                    expected_shape = (
+                        tuple(input_hidden_states.shape) if input_hidden_states is not None else None
+                    )
+                    raise RuntimeError(
+                        f"Decoder layer {block_id} replay shape mismatch: "
+                        f"expected {expected_shape}, got {tuple(output.shape)}."
+                    )
+                finite_output = bool(torch.isfinite(output).all().item())
+                if not finite_output:
+                    raise RuntimeError(
+                        f"Decoder layer {block_id} replay produced NaN or Inf values."
+                    )
+                self._rtn_replay_records.append({
+                    "decoder_layer": int(block_id),
+                    "sample_index": int(sample_idx),
+                    "shape": [int(value) for value in output.shape],
+                    "dtype": str(output.dtype).replace("torch.", ""),
+                    "finite": True,
+                })
                 if self.cpu_offload_activations:
                     output = output.cpu()
                 updated = list(args)
