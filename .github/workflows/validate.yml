@@ -20,6 +20,8 @@ jobs:
           for script in scripts/*.sh; do
             bash -n "$script"
           done
+      - name: Validate RCO distributed network binding
+        run: python -m unittest discover -s tests -p 'test_rco_launcher_config.py'
       - name: Validate GGUF tensor override format
         run: |
           python - <<'PY'

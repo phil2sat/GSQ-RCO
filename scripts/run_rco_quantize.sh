@@ -13,6 +13,22 @@ export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 export RCO_EXPERTS_ONLY=1
 
+# Pin the single-node distributed runtime to IPv4 loopback.
+RCO_MASTER_PORT="${RCO_MASTER_PORT:-29500}"
+if [[ ! "$RCO_MASTER_PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$RCO_MASTER_PORT < 1 || 10#$RCO_MASTER_PORT > 65535 )); then
+  echo "RCO_MASTER_PORT must be an integer between 1 and 65535, got: $RCO_MASTER_PORT" >&2
+  exit 2
+fi
+
+export MASTER_ADDR="127.0.0.1"
+export MASTER_PORT="$RCO_MASTER_PORT"
+export GLOO_SOCKET_IFNAME="lo"
+export NCCL_SOCKET_IFNAME="=lo"
+export NCCL_SOCKET_FAMILY="AF_INET"
+
+printf '[RCO DISTRIBUTED] static IPv4 rendezvous at %s:%s; Gloo=lo; RCCL=lo/AF_INET\n' \
+  "$MASTER_ADDR" "$MASTER_PORT"
+
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
 
 if [[ "${FORCE:-0}" == "1" ]]; then
@@ -29,11 +45,17 @@ if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
   exit 2
 fi
 
-exec python -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=1 \
+exec python -m torch.distributed.run \
+  --rdzv-backend=static \
+  --nnodes=1 \
+  --nproc-per-node=1 \
+  --node-rank=0 \
+  --master-addr="$MASTER_ADDR" \
+  --master-port="$MASTER_PORT" \
   "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
   --model_name_or_path "$MODEL" \
   --tokenizer_name "$MODEL" \
-  --quantizable_modules '.*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj)$' \
+  --quantizable_modules '.*\\.experts\\.[0-9]+\\.(gate_proj|up_proj|down_proj)$' \
   --pre_block_modules model.language_model.embed_tokens \
   --block_modules model.language_model.layers \
   --post_block_modules model.language_model.norm lm_head \
