@@ -327,8 +327,7 @@ def main() -> int:
 
             for bits in args.bitwidths:
                 progress.set_current(
-                    f"layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"projection={projection} bits={bits}"
+                    f"L{args.layer} E{expert_id + 1:03d}/{args.experts} {projection} {bits}b"
                 )
                 candidate_path = layer_dir / f"{bits}.pth"
                 qparams_path = layer_dir / f"{bits}_qparams.pt"
@@ -338,8 +337,7 @@ def main() -> int:
                     )
 
                 progress.set_current(
-                    f"loading candidate | layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"{projection} {bits}-bit"
+                    f"CAND E{expert_id + 1:03d}/{args.experts} {projection} {bits}b"
                 )
                 candidate_bytes += candidate_path.stat().st_size
                 stage_started = time.perf_counter()
@@ -349,8 +347,7 @@ def main() -> int:
                 stage_seconds["candidate_load"] += time.perf_counter() - stage_started
 
                 progress.set_current(
-                    f"loading qparams | layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"{projection} {bits}-bit"
+                    f"QPARAM E{expert_id + 1:03d}/{args.experts} {projection} {bits}b"
                 )
                 qparams_bytes += qparams_path.stat().st_size
                 stage_started = time.perf_counter()
@@ -377,9 +374,7 @@ def main() -> int:
                     raise SystemExit(f"Unexpected activation ordering: {module_name} {bits}-bit")
 
                 progress.set_current(
-                    f"GPU transfer + reconstruction + comparison | "
-                    f"layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"{projection} {bits}-bit"
+                    f"CHECK E{expert_id + 1:03d}/{args.experts} {projection} {bits}b"
                 )
                 stage_started = time.perf_counter()
                 candidate_check = candidate.to(device)
