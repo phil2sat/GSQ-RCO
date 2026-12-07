@@ -154,6 +154,7 @@ if [[ "$GSQ_RCO" == "1" ]]; then
   echo "[GSQ -> RCO] Starting RCO FastOBQ from GSQ run $GSQ_RUN_ID"
   RCO_INPUT_GSQ=1 \
   RCO_GSQ_RUN_DIR="$GSQ_RUN_DIR" \
+  RCO_GSQ_AUDIT_REPORT="$GSQ_AUDIT_REPORT" \
   RCO_MAX_LAYERS=1 \
   bash "$ROOT/scripts/run_rco_quantize.sh"
 
