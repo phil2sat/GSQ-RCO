@@ -128,8 +128,8 @@ def patch_rco_quantizer_source(source: str) -> str:
             )
         source = source.replace(old_loader, new_loader, 1)
     source = source.replace(
-        "    print(model)\\n",
-        '    print("[RCO STREAM] Gemma 4 layer-at-a-time checkpoint loader active.")\\n',
+        "    print(model)\n",
+        '    print("[RCO STREAM] Gemma 4 layer-at-a-time checkpoint loader active.")\n',
         1,
     )
 
