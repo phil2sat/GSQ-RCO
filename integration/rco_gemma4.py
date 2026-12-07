@@ -736,6 +736,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
 
     @torch.no_grad()
     def quantize(self, bitwidth_options: List[int], calibration_bitwidth: int):
+        quantize_wall = time.perf_counter()
+        quantize_cpu = time.process_time()
         device = self.device or next(self.model.parameters()).device
         self._calibration_bitwidth = calibration_bitwidth
         self._rtn_fallback_records = []
@@ -885,6 +887,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     stream_loader.release_module(name)
                 else:
                     module.to(device="meta")
+            # The output head is tied to the input embedding and is not used by RCO.
+            self.model.get_submodule("lm_head").to(device="meta")
         elif self.cpu_offload_modules:
             for module in pre_blocks:
                 module.cpu()
@@ -1071,4 +1075,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
             report_wall,
             report_cpu,
             device=device,
+        )
+        log_rco_timing(
+            "quantize_total",
+            quantize_wall,
+            quantize_cpu,
+            device=device,
+            details=f"replay_records={len(self._rtn_replay_records)}",
         )
