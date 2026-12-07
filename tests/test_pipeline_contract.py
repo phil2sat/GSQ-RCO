@@ -23,9 +23,19 @@ class PipelineContractTests(unittest.TestCase):
             'scripts/run_rco_build.sh',
             'scripts/run_gguf_export.sh',
         )
+        stages = (
+            'run_stage "GSQ quantization"',
+            'run_stage "GSQ source audit"',
+            'run_stage "Full-model GSQ to RCO checkpoint"',
+            'run_stage "RCO FastOBQ candidate generation"',
+            'run_stage "RCO exact-budget search"',
+            'run_stage "RCO checkpoint materialization"',
+            'run_stage "Final GGUF conversion and size-target quantization"',
+        )
         positions = [source.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('RCO_GSQ_INPUT=1', source)
+        self.assertIn('RCO_GSQ_INPUT="${RCO_GSQ_INPUT:-0}"', source)
+        self.assertIn('export RCO_GSQ_INPUT', source)
         self.assertIn('RCO_INPUT_MODEL=', source)
         self.assertIn('GGUF_MODEL_DIR="$RCO_BUILD_DIR"', source)
         self.assertIn('[[ -s "$GGUF_OUTPUT" ]]', source)

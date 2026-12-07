@@ -17,6 +17,7 @@ jobs:
       - name: Validate shell syntax
         run: |
           bash -n bootstrap.sh
+          bash -n run.sh audit.sh
           for script in scripts/*.sh; do
             bash -n "$script"
           done
