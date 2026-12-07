@@ -33,6 +33,8 @@ class PatchLayerScalarSaveTests(unittest.TestCase):
 class PatchProgressReporterTests(unittest.TestCase):
     def test_active_layer_is_not_reported_as_completed(self):
         source = '''import os
+_SEP = "─" * 60
+_ENABLED = True
 
 def _fmt_time(seconds):
     pass
@@ -57,6 +59,9 @@ def report_gptq_calib(j, total, elapsed):
         self.assertIn("Completed layers:", active_report)
         self.assertIn("class LiveProgress:", patched)
         self.assertIn("steps/s", patched)
+        self.assertIn("import sys", patched)
+        self.assertIn("import threading", patched)
+        self.assertIn("_OUTPUT_LOCK = threading.Lock()", patched)
 
     def test_patch_is_idempotent(self):
         source = '''import os
@@ -94,6 +99,10 @@ def train_all_layers():
         )
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
+            model.offload_to_meta(current_layer)
+
+            if max_layers is not None and count >= max_layers:
+                break
 
 def get_model_wrapper():
     pass
@@ -103,7 +112,7 @@ def get_model_wrapper():
         self.assertIn("report_layer(layer_idx, progress_total_layers", patched)
         self.assertIn("report_layer_complete(layer_idx, progress_total_layers)", patched)
         self.assertLess(
-            patched.index("save_progress(config.training.checkpoint_dir"),
+            patched.index("model.offload_to_meta(current_layer)"),
             patched.index("report_layer_complete("),
         )
 
