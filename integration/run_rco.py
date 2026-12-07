@@ -111,7 +111,8 @@ def patch_rco_quantizer_source(source: str) -> str:
     new_loader = (
         "    from integration.rco_streaming import load_gemma4_streamed_model\n"
         "    model = load_gemma4_streamed_model(\n"
-        "        args.model_name_or_path, dtype=args.dtype, device=device\n"
+        "        args.model_name_or_path, dtype=args.dtype, device=device,\n"
+        "        attn_implementation=args.attn_implementation\n"
         "    )\n"
     )
     if new_loader not in source:
