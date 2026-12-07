@@ -129,6 +129,10 @@ def train_all_layers():
         )
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
+            model.offload_to_meta(current_layer)
+
+            if max_layers is not None and count >= max_layers:
+                break
 
 def get_model_wrapper():
     pass
