@@ -80,6 +80,26 @@ class StepReportIntervalAstTests(unittest.TestCase):
         )
 
 
+
+class UpstreamGsqSnapshotTests(unittest.TestCase):
+    FIXTURES = Path(__file__).parent / "fixtures"
+
+    def test_patches_full_upstream_trainer_and_remains_valid_python(self):
+        source = (self.FIXTURES / "gsq_trainer.py").read_text(encoding="utf-8")
+        patched = patch_gsq_trainer_progress(source)
+        ast.parse(patched)
+        self.assertIn("training_progress.update(", patched)
+        self.assertNotIn("if epoch == 0:", patched)
+        self.assertEqual(patch_gsq_trainer_progress(patched), patched)
+
+    def test_patches_full_upstream_main_and_remains_valid_python(self):
+        source = (self.FIXTURES / "gsq_main.py").read_text(encoding="utf-8")
+        patched = patch_gsq_main_progress(source)
+        ast.parse(patched)
+        self.assertIn("report_layer_complete(layer_idx, progress_total_layers)", patched)
+        self.assertEqual(patch_gsq_main_progress(patched), patched)
+
+
 class PatchLayerScalarSaveTests(unittest.TestCase):
     def test_initializes_current_layer_only_in_scalar_branch(self):
         source = '''            if "layer_scalar" in pfx:
