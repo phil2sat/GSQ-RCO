@@ -323,7 +323,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
             if value.ndim == 0:
                 return [value] * count
             return [
-                value[index:index + 1].detach().cpu().clone()
+                value[index:index + 1].detach().cpu()
                 for index in range(count)
             ]
         if isinstance(value, dict):
@@ -1004,6 +1004,8 @@ class Gemma4Quantizer(UpstreamQuantizer):
                             block_id,
                             expert_id,
                         )
+                        for handle_name in expert_handles:
+                            handles.pop(handle_name, None)
                         del expert_handles
 
                     log_rco_timing(
