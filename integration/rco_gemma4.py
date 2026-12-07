@@ -1410,6 +1410,16 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     ],
                     dim=0,
                 ).to(device=output.device)
+                if tuple(gsq_reference.shape) != tuple(output.shape):
+                    raise RuntimeError(
+                        f"GSQ/RCO quality shape mismatch: "
+                        f"{tuple(gsq_reference.shape)} != {tuple(output.shape)}"
+                    )
+                if tuple(fp32_reference.shape) != tuple(output.shape):
+                    raise RuntimeError(
+                        f"FP32/RCO quality shape mismatch: "
+                        f"{tuple(fp32_reference.shape)} != {tuple(output.shape)}"
+                    )
                 self._update_output_metric(hybrid_vs_gsq, gsq_reference, output)
                 self._update_output_metric(hybrid_vs_fp32, fp32_reference, output)
 
@@ -1650,6 +1660,13 @@ class Gemma4Quantizer(UpstreamQuantizer):
             "schema_version": 1,
             "status": "PASS",
             "method": "RTN",
+            "algorithm": "RCO FastOBQ with zero-token RTN fallback",
+            "input_mode": (
+                "GSQ-seeded"
+                if os.environ.get("RCO_GSQ_INPUT", "0") == "1"
+                else "original-model"
+            ),
+            "gsq_run_id": os.environ.get("RCO_GSQ_RUN_ID"),
             "model": getattr(self.model.config, "_name_or_path", None),
             "started_at_utc": started_at.isoformat(),
             "completed_at_utc": completed_at.isoformat(),
