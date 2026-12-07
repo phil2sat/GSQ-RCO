@@ -58,10 +58,33 @@ def report_gptq_calib(j, total, elapsed):
         self.assertIn("def report_layer_complete", active_report)
         self.assertIn("Completed layers:", active_report)
         self.assertIn("class LiveProgress:", patched)
-        self.assertIn("{self.unit}/s", patched)
+        self.assertIn("step/s", patched)
         self.assertIn("import sys", patched)
         self.assertIn("import threading", patched)
         self.assertIn("_OUTPUT_LOCK = threading.Lock()", patched)
+
+    def test_replaces_legacy_renderer_with_terminal_line_renderer(self):
+        source = '''import os
+_SEP = "─" * 60
+
+class LiveProgress:
+    def __init__(self):
+        pass
+
+def _close_progress_line():
+    pass
+
+def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
+    pass
+
+def report_gptq_calib(j, total, elapsed):
+    pass
+'''
+        patched = patch_progress_reporter(source)
+        self.assertIn('open("/dev/tty"', patched)
+        self.assertIn('self.stream.write("\\\\r\\\\x1b[2K" + line)', patched)
+        self.assertIn("if self.interactive:", patched)
+        self.assertNotIn("def __init__(self):", patched)
 
     def test_patch_is_idempotent(self):
         source = '''import os
@@ -203,7 +226,7 @@ class QuantizationTrainer:
         patched = patch_gsq_trainer_progress(self._source())
         self.assertIn("LiveProgress", patched)
         self.assertIn("Initial validation", patched)
-        self.assertIn("Gumbel epoch", patched)
+        self.assertIn("Gumbel E", patched)
         self.assertIn("Validation epoch", patched)
         self.assertIn("min(10, steps_per_epoch", patched)
         self.assertNotIn("report_gumbel_step(step, num_training_steps", patched)
