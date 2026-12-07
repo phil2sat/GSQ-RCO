@@ -94,6 +94,8 @@ class PatchGsqMainProgressTests(unittest.TestCase):
 def train_all_layers():
         num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
         report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
+        trainer.train_layer(layer, train_all, val_all, logger,
+                            layer_idx=layer_idx, num_layers=num_layers)
         report_throughput(
             layer_idx, num_layers, layer_time, gptq_time, train_time,
         )
@@ -110,6 +112,7 @@ def get_model_wrapper():
         patched = patch_gsq_main_progress(source)
         self.assertIn("progress_total_layers = min(num_layers, max_layers)", patched)
         self.assertIn("report_layer(layer_idx, progress_total_layers", patched)
+        self.assertIn("num_layers=progress_total_layers)", patched)
         self.assertIn("report_layer_complete(layer_idx, progress_total_layers)", patched)
         self.assertLess(
             patched.index("model.offload_to_meta(current_layer)"),
@@ -124,6 +127,8 @@ def get_model_wrapper():
 def train_all_layers():
         num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
         report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
+        trainer.train_layer(layer, train_all, val_all, logger,
+                            layer_idx=layer_idx, num_layers=num_layers)
         report_throughput(
             layer_idx, num_layers, layer_time, gptq_time, train_time,
         )
