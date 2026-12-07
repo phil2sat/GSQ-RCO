@@ -49,7 +49,22 @@ if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
   SAVE_DIR="${SAVE_DIR:-/server/models/gemma4-gsq-rco/rco-gsq/$GSQ_RUN_ID}"
   export RCO_SAVE_DIR="$SAVE_DIR"
   GSQ_AUDIT_REPORT="${RCO_GSQ_AUDIT_REPORT:-$GSQ_RUN_DIR/audit/layer-000.json}"
-  if [[ ! -f "$GSQ_AUDIT_REPORT" ]]; then
+  audit_is_current=0
+  if [[ -f "$GSQ_AUDIT_REPORT" ]] && python -c '
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    report = json.load(source)
+valid = (
+    report.get("status") == "PASS"
+    and report.get("algorithm") == "GSQ"
+    and bool(report.get("source_sha256"))
+)
+raise SystemExit(0 if valid else 1)
+' "$GSQ_AUDIT_REPORT"; then
+    audit_is_current=1
+  fi
+  if [[ "$audit_is_current" != "1" ]]; then
     python "$ROOT/scripts/audit_gsq_layer.py" \
       --run-dir "$GSQ_RUN_DIR" \
       --layer 0 --experts 128 --group-size 64 --bits 4 \
