@@ -72,7 +72,7 @@ def patch_progress_reporter(source: str) -> str:
     live_progress = '''
 
 class LiveProgress:
-    """Render a compact, audit-style progress bar without flooding run logs."""
+    """Render a stable, fixed-column progress line."""
 
     def __init__(self, label, total, unit="steps", report_interval=10):
         self.label = str(label)
@@ -109,20 +109,18 @@ class LiveProgress:
 
     def _terminal_width(self):
         try:
-            return max(60, os.get_terminal_size(self.stream.fileno()).columns)
+            return max(40, os.get_terminal_size(self.stream.fileno()).columns - 1)
         except (AttributeError, OSError):
-            return 120
+            return 100
 
     @staticmethod
     def _format_duration(seconds):
         if seconds is None:
-            return "--:--"
+            return "--:--:--"
         value = max(0, int(seconds))
         hours, remainder = divmod(value, 3600)
         minutes, seconds = divmod(remainder, 60)
-        if hours:
-            return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
-        return f"{minutes:02d}:{seconds:02d}"
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
     def start(self):
         global _ACTIVE_PROGRESS
@@ -154,28 +152,68 @@ class LiveProgress:
             self.current = str(description)
 
     def _render(self, completed, current):
+        """Build a line with fixed columns and exactly one terminal row of width."""
+        width = self.terminal_width
+        label_width = 18
+        rate_width = 13
+        count_width = 11
+        percent_width = 6
+        timing_width = 17
+        fixed_width = (
+            4 + label_width + 1
+            + percent_width + 1
+            + count_width + 1
+            + rate_width + 1
+            + timing_width + 1
+        )
+        bar_width = max(4, min(24, width - fixed_width))
+        detail_width = max(0, width - fixed_width - bar_width)
+
         elapsed_seconds = max(time.monotonic() - self.started, 0.001)
         rate = completed / elapsed_seconds
         remaining = (
             (self.total - completed) / rate
-            if completed and rate > 0
+            if completed > 0 and rate > 0
             else None
         )
         percentage = min(100.0, 100.0 * completed / self.total)
         elapsed = self._format_duration(elapsed_seconds)
         eta = self._format_duration(remaining)
 
-        bar_width = 20
+        label = f"{self.label[:label_width]:<{label_width}}"
         filled = min(bar_width, int(bar_width * percentage / 100.0))
-        bar = "█" * filled + "░" * (bar_width - filled)
-        count = f"{completed:,}/{self.total:,}"
+        bar = "━" * filled + "─" * (bar_width - filled)
+        percent_text = f"{percentage:5.1f}%"
+        count_text = f"{completed:>5,}/{self.total:>5,}"
         rate_unit = "step/s" if self.unit == "steps" else "batch/s"
-        timing = f"[{elapsed}<{eta}, {rate:.2f} {rate_unit}]"
-        prefix = f"GSQ {self.label}: {percentage:5.1f}%|{bar}| {count} {timing} "
-        available = max(0, self.terminal_width - len(prefix) - 1)
-        if len(current) > available:
-            current = current[: max(0, available - 1)] + "…"
-        return prefix + current
+        rate_text = f"{rate:>5.2f} {rate_unit}"
+        timing_text = f"{elapsed}<{eta}"
+        detail_text = str(current).replace("\\n", " ").strip()
+        if detail_width:
+            detail_text = detail_text[:detail_width].ljust(detail_width)
+        else:
+            detail_text = ""
+
+        plain_line = (
+            f"GSQ {label} {bar} {percent_text} {count_text} "
+            f"{rate_text:>{rate_width}} {timing_text} {detail_text}"
+        )
+        plain_line = plain_line[:width].ljust(width)
+
+        if not self.interactive:
+            return plain_line
+
+        # Apply color only after layout so ANSI sequences never affect column widths.
+        label_end = 4 + label_width
+        bar_start = label_end + 1
+        bar_end = bar_start + bar_width
+        return (
+            plain_line[:4]
+            + "\\x1b[1;36m" + plain_line[4:label_end] + "\\x1b[0m"
+            + plain_line[label_end:bar_start]
+            + "\\x1b[32m" + plain_line[bar_start:bar_end] + "\\x1b[0m"
+            + plain_line[bar_end:]
+        )
 
     def _emit(self, final=False):
         with self.lock:
