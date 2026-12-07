@@ -170,6 +170,24 @@ def main() -> int:
 
     from quant.qparams import dequantize_from_qparams, load_qparams
 
+    requested_device = os.environ.get("RCO_AUDIT_DEVICE", "auto").lower()
+    if requested_device not in {"auto", "cpu", "cuda"}:
+        raise SystemExit("RCO_AUDIT_DEVICE must be one of: auto, cpu, cuda.")
+    if requested_device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("RCO_AUDIT_DEVICE=cuda was requested, but no HIP/CUDA device is available.")
+    if requested_device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(requested_device)
+    if device.type == "cuda":
+        print(
+            f"[RCO AUDIT] compute_device=GPU name={torch.cuda.get_device_name(0)} "
+            f"runtime={'HIP' if torch.version.hip else 'CUDA'}",
+            flush=True,
+        )
+    else:
+        print("[RCO AUDIT] compute_device=CPU", flush=True)
+
     report = json.loads(args.report.read_text(encoding="utf-8"))
     if report.get("status") != "PASS":
         raise SystemExit(f"RTN report status is not PASS: {report.get('status')!r}")
@@ -212,6 +230,13 @@ def main() -> int:
         flush=True,
     )
     progress = AuditProgress(total_pairs)
+    stage_seconds = {
+        "candidate_load": 0.0,
+        "qparams_load": 0.0,
+        "device_transfer_and_validation": 0.0,
+    }
+    candidate_bytes = 0
+    qparams_bytes = 0
     progress.start()
 
     for expert_id in range(args.experts):
@@ -242,23 +267,21 @@ def main() -> int:
                     f"loading candidate | layer={args.layer} expert={expert_id + 1}/{args.experts} "
                     f"{projection} {bits}-bit"
                 )
+                candidate_bytes += candidate_path.stat().st_size
+                stage_started = time.perf_counter()
                 candidate = torch.load(
                     candidate_path, map_location="cpu", weights_only=True
                 )
+                stage_seconds["candidate_load"] += time.perf_counter() - stage_started
+
                 progress.set_current(
                     f"loading qparams | layer={args.layer} expert={expert_id + 1}/{args.experts} "
                     f"{projection} {bits}-bit"
                 )
+                qparams_bytes += qparams_path.stat().st_size
+                stage_started = time.perf_counter()
                 bundle = load_qparams(layer_dir, bits)
-                progress.set_current(
-                    f"reconstructing | layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"{projection} {bits}-bit"
-                )
-                reconstructed = dequantize_from_qparams(bundle)
-                progress.set_current(
-                    f"checking tensors | layer={args.layer} expert={expert_id + 1}/{args.experts} "
-                    f"{projection} {bits}-bit"
-                )
+                stage_seconds["qparams_load"] += time.perf_counter() - stage_started
 
                 if tuple(candidate.shape) != shape:
                     raise SystemExit(
@@ -278,21 +301,67 @@ def main() -> int:
                     raise SystemExit(f"Quantization mode mismatch: {module_name} {bits}-bit")
                 if bundle.get("act_order") is not False:
                     raise SystemExit(f"Unexpected activation ordering: {module_name} {bits}-bit")
-                if not torch.isfinite(candidate).all():
+
+                progress.set_current(
+                    f"GPU transfer + reconstruction + comparison | "
+                    f"layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"{projection} {bits}-bit"
+                )
+                stage_started = time.perf_counter()
+                candidate_check = candidate.to(device)
+                bundle_check = dict(bundle)
+                for tensor_name in ("qweight", "scales", "zeros"):
+                    bundle_check[tensor_name] = bundle[tensor_name].to(device)
+                reconstructed = dequantize_from_qparams(bundle_check)
+
+                if not torch.isfinite(candidate_check).all():
                     raise SystemExit(f"Candidate contains NaN/Inf: {candidate_path}")
-                if not torch.isfinite(bundle["scales"]).all() or torch.any(bundle["scales"] <= 0):
+                if (
+                    not torch.isfinite(bundle_check["scales"]).all()
+                    or torch.any(bundle_check["scales"] <= 0)
+                ):
                     raise SystemExit(f"Invalid scales: {qparams_path}")
-                if not torch.isfinite(bundle["zeros"]).all():
+                if not torch.isfinite(bundle_check["zeros"]).all():
                     raise SystemExit(f"Invalid zero points: {qparams_path}")
-                min_code = int(bundle["qweight"].min().item())
-                max_code = int(bundle["qweight"].max().item())
+                min_code = int(bundle_check["qweight"].min().item())
+                max_code = int(bundle_check["qweight"].max().item())
                 if min_code < 0 or max_code > (1 << bits) - 1:
                     raise SystemExit(f"Quantized code outside {bits}-bit range: {qparams_path}")
-                torch.testing.assert_close(candidate, reconstructed, rtol=1e-5, atol=1e-6)
+                torch.testing.assert_close(
+                    candidate_check, reconstructed, rtol=1e-5, atol=1e-6
+                )
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                stage_seconds["device_transfer_and_validation"] += (
+                    time.perf_counter() - stage_started
+                )
                 checked += 1
                 progress.advance()
 
     progress.finish()
+
+    total_elapsed = max(time.monotonic() - progress.started, 0.001)
+    total_bytes = candidate_bytes + qparams_bytes
+    load_seconds = stage_seconds["candidate_load"] + stage_seconds["qparams_load"]
+    apparent_load_rate = (
+        total_bytes / load_seconds / (1024 ** 2) if load_seconds > 0 else 0.0
+    )
+    print(
+        f"[RCO AUDIT] storage: candidate={candidate_bytes / (1024 ** 3):.2f} GiB, "
+        f"qparams={qparams_bytes / (1024 ** 3):.2f} GiB, "
+        f"total={total_bytes / (1024 ** 3):.2f} GiB, "
+        f"load+deserialize={load_seconds:.1f}s, "
+        f"apparent_rate={apparent_load_rate:.1f} MiB/s",
+        flush=True,
+    )
+    print(
+        f"[RCO AUDIT] timing: candidate_load={stage_seconds['candidate_load']:.1f}s, "
+        f"qparams_load={stage_seconds['qparams_load']:.1f}s, "
+        f"{device.type}_transfer+reconstruction+checks="
+        f"{stage_seconds['device_transfer_and_validation']:.1f}s, "
+        f"total={total_elapsed:.1f}s",
+        flush=True,
+    )
 
     expected_modules = args.experts * len(projections)
     fallback_count = len(fallback_modules)
