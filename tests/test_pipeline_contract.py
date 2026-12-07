@@ -33,6 +33,11 @@ class PipelineContractTests(unittest.TestCase):
         self.assertNotIn('GSQ_GGUF_OUTPUT', source)
         self.assertNotIn('export MODE=', source)
 
+    def test_top_level_runner_resolves_repository_root_from_its_own_directory(self) -> None:
+        source = self.read("run.sh")
+        self.assertIn('ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"', source)
+        self.assertNotIn('dirname "${BASH_SOURCE[0]}")/..', source)
+
     def test_gsq_launcher_only_runs_gsq_quantization(self) -> None:
         source = self.read("scripts/run_gsq.sh")
         self.assertIn('python main.py "${ARGS[@]}"', source)
