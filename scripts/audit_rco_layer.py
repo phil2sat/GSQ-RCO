@@ -1,31 +1,100 @@
 #!/usr/bin/env python3
-"""Audit a real RCO Gemma 4 layer database and its RTN/replay report."""
+"""Audit the generated Gemma 4 RCO database for one decoder layer."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
-import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+RCO_SOURCE = PROJECT_ROOT / "vendor" / "RCO" / "src"
+RUNTIME_MARKER = "GSQ_RCO_AUDIT_RUNTIME"
+
+
+def _ensure_isolated_runtime() -> None:
+    """Re-enter this script under the project's runtime without touching the caller shell."""
+    if os.environ.get(RUNTIME_MARKER) == "1":
+        return
+
+    child_env = os.environ.copy()
+    # runtime.sh sources current_run_log.sh; this prevents log truncation/redirection.
+    child_env["GSQ_RCO_LOGGING_ACTIVE"] = "1"
+
+    bootstrap = r'''
+set -Eeuo pipefail
+cd "$1"
+source scripts/runtime.sh
+export GSQ_RCO_AUDIT_RUNTIME=1
+export PYTHONPATH="$PWD/vendor/RCO/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$AXOLOTL_PYTHON" scripts/audit_rco_layer.py --_runtime-ready "${@:2}"
+'''
+    command = [
+        "bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        bootstrap,
+        "gsq-rco-audit",
+        str(PROJECT_ROOT),
+        *sys.argv[1:],
+    ]
+    completed = subprocess.run(command, cwd=PROJECT_ROOT, env=child_env, check=False)
+    raise SystemExit(completed.returncode)
 
 
 def parse_args() -> argparse.Namespace:
+    model_path = Path(
+        os.environ.get("MODEL", "/models/gemma-4-26B-A4B-it-SOMPOA-heresy")
+    )
+    save_dir = Path(
+        os.environ.get("RCO_SAVE_DIR", "/server/models/gemma4-gsq-rco/rco")
+    )
+    default_database = save_dir / model_path.name / "4bit"
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--database", type=Path, default=default_database)
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=default_database / "rtn-fallback-report.json",
+    )
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--experts", type=int, default=128)
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--bitwidths", type=int, nargs="+", default=[3, 4, 5, 8])
     parser.add_argument("--expected-replay-samples", type=int, default=1)
+    parser.add_argument(
+        "--_runtime-ready",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser.parse_args()
 
 
 def main() -> int:
+    _ensure_isolated_runtime()
+
+    if not RCO_SOURCE.is_dir():
+        raise SystemExit(
+            f"RCO source checkout not found: {RCO_SOURCE}. Run the repository bootstrap first."
+        )
+    if str(RCO_SOURCE) not in sys.path:
+        sys.path.insert(0, str(RCO_SOURCE))
+
+    import torch
+
     args = parse_args()
     if args.experts < 1 or args.group_size < 1:
         raise SystemExit("experts and group-size must be positive.")
+    if args.expected_replay_samples < 1:
+        raise SystemExit("expected-replay-samples must be positive.")
+    if not args.bitwidths or any(bits < 1 for bits in args.bitwidths):
+        raise SystemExit("bitwidths must contain positive integers.")
     if not args.database.is_dir():
         raise SystemExit(f"RCO database directory does not exist: {args.database}")
     if not args.report.is_file():
@@ -38,13 +107,21 @@ def main() -> int:
         raise SystemExit(f"RTN report status is not PASS: {report.get('status')!r}")
     if args.layer not in report.get("run_scope", {}).get("decoder_layers_replayed", []):
         raise SystemExit("The requested decoder layer is absent from the replay validation report.")
-    if len(report.get("replay_validation", [])) < args.expected_replay_samples:
+
+    replay_records = report.get("replay_validation", [])
+    if len(replay_records) < args.expected_replay_samples:
         raise SystemExit(
             f"Expected at least {args.expected_replay_samples} replay records, "
-            f"found {len(report.get('replay_validation', []))}."
+            f"found {len(replay_records)}."
         )
-    for replay in report["replay_validation"]:
-        if replay.get("decoder_layer") == args.layer and replay.get("finite") is not True:
+    layer_replays = [item for item in replay_records if item.get("decoder_layer") == args.layer]
+    if len(layer_replays) < args.expected_replay_samples:
+        raise SystemExit(
+            f"Expected at least {args.expected_replay_samples} replay records for layer "
+            f"{args.layer}, found {len(layer_replays)}."
+        )
+    for replay in layer_replays:
+        if replay.get("finite") is not True:
             raise SystemExit(f"Non-finite replay record: {replay}")
 
     projections = {
@@ -57,6 +134,7 @@ def main() -> int:
         item["module_name"]: item
         for item in report.get("fallbacks", [])
     }
+
     for expert_id in range(args.experts):
         for projection, shape in projections.items():
             module_name = (
@@ -76,6 +154,7 @@ def main() -> int:
                     raise SystemExit(
                         f"Missing candidate or qparams for {module_name} at {bits} bits."
                     )
+
                 candidate = torch.load(
                     candidate_path, map_location="cpu", weights_only=True
                 )
@@ -89,8 +168,11 @@ def main() -> int:
                     )
                 if tuple(bundle["qweight"].shape) != shape:
                     raise SystemExit(f"QParams weight shape mismatch: {module_name} {bits}-bit")
-                if tuple(bundle["scales"].shape) != (shape[0], shape[1] // args.group_size):
-                    raise SystemExit(f"QParams scale shape mismatch: {module_name} {bits}-bit")
+                expected_scales = (shape[0], shape[1] // args.group_size)
+                if tuple(bundle["scales"].shape) != expected_scales:
+                    raise SystemExit(
+                        f"QParams scale shape mismatch: {module_name} {bits}-bit"
+                    )
                 if bundle.get("bits") != bits or bundle.get("group_size") != args.group_size:
                     raise SystemExit(f"QParams metadata mismatch: {module_name} {bits}-bit")
                 if bundle.get("sym") is not True or bundle.get("perchannel") is not True:
@@ -103,9 +185,10 @@ def main() -> int:
                     raise SystemExit(f"Invalid scales: {qparams_path}")
                 if not torch.isfinite(bundle["zeros"]).all():
                     raise SystemExit(f"Invalid zero points: {qparams_path}")
+                min_code = int(bundle["qweight"].min().item())
                 max_code = int(bundle["qweight"].max().item())
-                if max_code > (1 << bits) - 1:
-                    raise SystemExit(f"Quantized code exceeds {bits}-bit range: {qparams_path}")
+                if min_code < 0 or max_code > (1 << bits) - 1:
+                    raise SystemExit(f"Quantized code outside {bits}-bit range: {qparams_path}")
                 torch.testing.assert_close(candidate, reconstructed, rtol=1e-5, atol=1e-6)
                 checked += 1
 
@@ -120,7 +203,9 @@ def main() -> int:
     }
     unexpected = set(fallback_modules) - expected_names
     if unexpected:
-        raise SystemExit(f"RTN report contains modules outside the audited layer: {sorted(unexpected)[:5]}")
+        raise SystemExit(
+            f"RTN report contains modules outside the audited layer: {sorted(unexpected)[:5]}"
+        )
 
     summary = {
         "status": "PASS",
@@ -132,9 +217,9 @@ def main() -> int:
         "bitwidths": args.bitwidths,
         "group_size": args.group_size,
         "rtn_fallback_modules": fallback_count,
-        "replay_records": len(report["replay_validation"]),
-        "report": str(args.report),
+        "replay_records": len(replay_records),
         "database": str(args.database),
+        "report": str(args.report),
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
