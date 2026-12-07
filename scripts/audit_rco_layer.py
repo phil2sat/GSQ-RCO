@@ -462,6 +462,9 @@ def main() -> int:
         "replay_records": len(replay_records),
         "database": str(args.database),
         "report": str(args.report),
+        "algorithm": report.get("algorithm", "RCO FastOBQ"),
+        "input_mode": report.get("input_mode", "original-model"),
+        "gsq_run_id": report.get("gsq_run_id"),
         "quality_comparison": report.get("quality_comparison"),
     }
     audit_output = args.audit_output or (
