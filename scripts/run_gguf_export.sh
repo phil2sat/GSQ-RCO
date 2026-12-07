@@ -12,9 +12,6 @@ TENSOR_TYPES="${GGUF_TENSOR_TYPE_FILE:-$ROOT/configs/gemma4_26b_a4b.tensor-types
 SEQUENCE_LENGTH="${RCO_SEQUENCE_LENGTH:-512}"
 IMATRIX_TOKENS="${IMATRIX_TOKENS:-32768}"
 TARGET_SIZE="${GGUF_TARGET_SIZE:-13750MiB}"
-export HF_HOME="${HF_HOME:-/models/huggingface}"
-export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
-export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 
 if [[ -z "$LLAMA_CPP_ROOT" ]]; then
   echo "llama.cpp checkout not found. Expected /models/llama.cpp or set LLAMA_CPP_ROOT." >&2

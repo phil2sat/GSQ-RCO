@@ -10,9 +10,6 @@ RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
 LAYER_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"
 OUTPUT_DIR="${RCO_SEARCH_DIR:-/server/models/gemma4-gsq-rco/rco-search}"
 OFFLOAD_DIR="${RCO_SEARCH_OFFLOAD_DIR:-/models/gemma4-gsq-rco/rco-search-offload}"
-export HF_HOME="${HF_HOME:-/models/huggingface}"
-export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
-export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 
 # Pin any single-node distributed initialization to IPv4 loopback.
 RCO_MASTER_PORT="${RCO_MASTER_PORT:-29500}"

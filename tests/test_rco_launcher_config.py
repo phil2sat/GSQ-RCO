@@ -35,18 +35,20 @@ class RcoLauncherNetworkTests(unittest.TestCase):
             'GSQ_ACT_CACHE_DIR="${GSQ_ACT_CACHE_DIR:-/models/gemma4-gsq-rco/gsq/$MODEL_NAME/activation_cache}"',
             gsq,
         )
-        self.assertIn('HF_HOME="${HF_HOME:-/models/huggingface}"', gsq)
-
-        for relative_path in (
+        launcher_paths = (
+            "scripts/run_gsq.sh",
             "scripts/run_rco_quantize.sh",
             "scripts/run_rco_search.sh",
             "scripts/run_rco_pipeline.sh",
             "scripts/run_gguf_export.sh",
-        ):
+        )
+        for relative_path in launcher_paths:
             with self.subTest(path=relative_path):
                 source = (ROOT / relative_path).read_text(encoding="utf-8")
-                self.assertIn('HF_HOME="${HF_HOME:-/models/huggingface}"', source)
-                self.assertNotIn("/daten/huggingface", source)
+                self.assertNotRegex(
+                    source,
+                    r"(?m)^\\s*export (?:HF_HOME|HF_DATASETS_CACHE|TRANSFORMERS_CACHE)=",
+                )
 
         for relative_path in (
             "scripts/run_rco_search.sh",
