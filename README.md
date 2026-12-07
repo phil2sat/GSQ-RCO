@@ -445,7 +445,7 @@ Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO databa
 
 ## Real Gemma 4 MoE layer qualification
 
-Before a full 30-layer run, qualify one real decoder layer with the same production model, calibration loader, FastOBQ parameters, quantization bitwidths, and target GPU. `RCO_MAX_LAYERS=1` limits the adapter to decoder layer 0 while preserving the original model module list for calibration capture and replay. It does not reduce the 128 experts or the three expert projections.
+Before a full 30-layer run, qualify one real decoder layer with the production model, calibration loader, FastOBQ parameters, bitwidths, and target GPU. `RCO_MAX_LAYERS=1` limits quantization to decoder layer 0 while preserving the original model module list. The model loader materializes only the embedding and block 0; later layers remain meta and are not loaded during this one-layer test. All 128 experts and all three expert projections are still qualified.
 
 The first-layer validation writes to a separate database root. Do not point this smoke test at the production database, and do not set `FORCE=1`:
 
@@ -454,6 +454,9 @@ RCO_MAX_LAYERS=1 \
 RCO_SAVE_DIR=/server/models/gemma4-gsq-rco/rco-layer0-validation \
 RCO_CALIBRATION_TOKENS=32768 \
 RCO_SEQUENCE_LENGTH=512 \
+RCO_CALIBRATION_BATCH_SIZE=8 \
+RCO_EXPERT_ACTIVATION_CACHE_MAX_GIB=8 \
+RCO_MIN_MEM_AVAILABLE_GIB=6 \
 bash scripts/run_rco_quantize.sh
 
 source scripts/runtime.sh
@@ -465,9 +468,9 @@ python scripts/audit_rco_layer.py \
 
 A successful qualification requires all 384 expert projections (128 experts times gate/up/down) to have all four bitwidth candidates and qparams sidecars: 1,536 candidate files plus 1,536 qparams files. The audit checks exact tensor dimensions, group counts, bitwidth metadata, symmetric per-channel settings, finite/positive scales, code ranges, and exact candidate reconstruction from qparams. It also checks that the RTN report only references modules in the audited layer.
 
-During quantization, the adapter replays each calibration sample through the now-quantized decoder layer. Every replay must return a tensor with the same hidden-state shape and only finite values. The report records each replay's decoder layer, sample index, output shape, dtype, and finite-value check. This validates the quantized layer's forward path; it is not a quality/perplexity evaluation.
+During quantization, the adapter records activation capture, per-expert Hessian construction, combined gate/up FastOBQ, down-projection FastOBQ, candidate/qparams writes, quantized-layer replay, and total decoder-layer duration. Each record includes wall time, process CPU time, host RSS/high-water/swap, available host RAM, and GPU allocated/reserved/peak memory. The adapter replays the quantized decoder layer in microbatches. Every replay must return a tensor with the original hidden-state shape and only finite values. The report records each replay's layer, sample index, output shape, dtype, and finite-value check. This validates the quantized layer's forward path; it is not a quality/perplexity evaluation.
 
-The first-layer qualification is not complete until the command exits successfully and the audit prints `status: PASS`. Preserve the database and log for the subsequent RCO Search smoke test. The next qualification stages are Search, assignment validation, HF checkpoint materialization, GGUF export, and actual GGUF inference.
+The first-layer qualification is not complete until the command exits successfully and the audit prints `status: PASS`. Inspect the live log with `tail -f /tmp/current_run.log`; every nested runner prints its PID. Preserve the database and this log for the subsequent RCO Search smoke test. The next qualification stages are Search, assignment validation, HF checkpoint materialization, GGUF export, and actual GGUF inference.
 
 ## RCO zero-token RTN fallback
 
@@ -483,14 +486,14 @@ After a successful quantization run, the adapter writes `rtn-fallback-report.jso
 
 The report is finalized only after the full quantization stage completes successfully. The RTN result is a weight-only round-to-nearest fallback, not an activation-calibrated FastOBQ result; downstream sensitivity search remains responsible for evaluating the candidates.
 
-Run the isolated GPU-backed regression tests with:
+Run the RCO regression tests with:
 
 ```bash
 source scripts/runtime.sh
-python -m unittest discover -s tests -p 'test_rco_rtn.py' -v
+python -m unittest discover -s tests -p 'test_rco_*.py' -v
 ```
 
-The RTN test uses a temporary directory and a synthetic single-expert projection. It verifies all four candidate bitwidths, qparams round-trip reconstruction, and report contents without modifying the production RCO database.
+The tests cover the zero-token RTN fallback, the layer-at-a-time Safetensors loader, its load/release behavior and source patch idempotence, and combined gate/up FastOBQ output. They use synthetic small tensors and temporary directories; they do not modify the production RCO database.
 
 ## Important implementation boundary
 
