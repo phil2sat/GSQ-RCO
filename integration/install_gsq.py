@@ -301,7 +301,7 @@ def report_layer_complete(layer_idx, num_layers):
         marker = "\ndef report_layer("
         if marker not in source:
             raise SystemExit("Could not locate the report_layer() insertion point.")
-        source = source.replace(marker, "\n" + close_helper + "def report_layer(", 1)
+        source = source.replace(marker, close_helper + "def report_layer(", 1)
     return source
 
 
