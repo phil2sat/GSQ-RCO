@@ -212,6 +212,7 @@ def load_gemma4_streamed_model(
     *,
     dtype: torch.dtype,
     device: torch.device | str,
+    attn_implementation: str | None = None,
 ) -> torch.nn.Module:
     """Construct Gemma 4 on meta and load only embeddings plus decoder block 0."""
     from accelerate import init_empty_weights
@@ -227,7 +228,11 @@ def load_gemma4_streamed_model(
             f"{getattr(config, 'model_type', None)!r}"
         )
     with init_empty_weights(include_buffers=False):
-        model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_config(
+            config,
+            trust_remote_code=True,
+            attn_implementation=attn_implementation,
+        )
     model.eval()
     model.config._name_or_path = str(model_path)
     log_rco_timing(
