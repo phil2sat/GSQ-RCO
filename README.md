@@ -164,14 +164,14 @@ For every remote task:
 5. Follow the strict SSH bridge request format and wait for the complete `[SSH_BRIDGE_RESULT]` block before proceeding.
 6. Keep repository changes directly on `main`; do not create branches or pull requests. Do not use `FORCE=1` or delete existing output unless that rebuild/removal is explicitly intended.
 
-## Current continuation checkpoint (2026-12-06)
+## Current continuation checkpoint (2026-12-07)
 
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
 - The RCO runner defaults now place candidate data and the final GGUF under `/server/models/gemma4-gsq-rco`; temporary build/export files and search offload remain on `/daten`.
 - On 2026-12-07, the RCO quantizer was changed to instantiate the model on the meta device and load only the embedding and active decoder block from indexed Safetensors shards. It no longer calls `from_pretrained()` to materialize the complete checkpoint in host RAM.
 - MoE calibration now captures routed expert activations in bounded host RAM during one calibration sweep per decoder block. It quantizes one expert at a time, shares the gate/up input Hessian, and combines gate/up weights into one FastOBQ pass.
-- The streamed implementation has not yet been hardware-qualified. The next layer-0 run must measure load, calibration, FastOBQ, replay, wall-clock, RAM/swap, and GPU memory before a new ETA is accepted.
+- The streamed implementation has not yet been hardware-qualified. The 2026-12-07 retry ran the previous source commit `c5d549b9d628f87e507a3f8ebe3eae8e452e918e`, not the current streamed code. It was still loading the full checkpoint when it stopped; see the run record below. The next layer-0 run must measure checkpoint load, calibration, Hessians, FastOBQ, artifact writes, replay, total wall-clock, RAM/swap, and GPU memory before a new ETA is accepted.
 - The model-matched imatrix GGUF is available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` and is auto-selected by the GGUF export runner; C4-based matrix generation remains the fallback.
 - The GSQ layer-0 smoke test passed. No full 30-layer GSQ run has been validated.
 - Full RCO search performance, the final HF/GGUF export, and the 13,750 MiB final GGUF have not yet been validated.
@@ -271,6 +271,28 @@ Default controls:
 | FastOBQ `--group_size` | 64 | Weight input-column group size; unrelated to calibration microbatch size |
 
 For 64 sequences at microbatch size 8, the layer calibration sweep uses eight block forwards, rather than sixteen separate expert-group sweeps of eight forwards each with the former group-size-8 implementation. The quantized-block replay also uses microbatches of eight. Each stage reports measured durations and memory telemetry to `/tmp/current_run.log`. These are algorithmic improvements, not measured speedup claims; the exact hardware timings must come from the next successful layer-0 run.
+
+### Full-checkpoint load attempt before the streaming fix (2026-12-07)
+
+This run is retained as a diagnostic baseline, not a qualification of the current code:
+
+| Measurement | Result |
+|---|---:|
+| Source commit on host | `c5d549b9d628f87e507a3f8ebe3eae8e452e918e` |
+| Command | `RCO_MAX_LAYERS=1 bash scripts/run_rco_quantize.sh` |
+| Wall time | 1,688 s (28 min 8 s) |
+| CPU time | 1,669 s user + 486 s system |
+| Average CPU utilization | 127% |
+| Maximum resident set | 29,718,264 kB (28.34 GiB) |
+| Swap used by process | 0 kB |
+| Safetensors loading progress at stop | 621 / 1,013 (61.3%) |
+| Process exit | SIGKILL, exit code -9 |
+| Quantization started | No |
+| RCO artifacts produced | None |
+
+Preflight passed and identified the expected 30 layers, 128 experts, hidden size 2,816, expert intermediate size 704, top-k 8, and a 15.98 GiB WX 9100. The log shows the original Hugging Face full-checkpoint loader progressing through all checkpoint tensors. This was the old implementation: `RCO_MAX_LAYERS=1` limited the quantization loop, but did not make model construction layer-streamed. The process reached 28.34 GiB maximum RSS and was terminated before quantization; no FastOBQ or replay timings exist for this attempt.
+
+This 28-minute loading time must not be added to the new implementation's estimate. The current loader is a separate implementation committed after the source revision used by that run. It is not considered verified until a new host run prints `[RCO STREAM] Full checkpoint was not loaded`, reports per-module `checkpoint_load` timings, completes layer-0 quantization, and passes `scripts/audit_rco_layer.py`.
 
 ### RCO FastOBQ production-parameter microbenchmark
 
