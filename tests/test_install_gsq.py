@@ -57,7 +57,7 @@ def report_gptq_calib(j, total, elapsed):
         exec(compile(patch_progress_reporter(source), "<progress>", "exec"), namespace)
         output = StringIO()
         with redirect_stdout(output):
-            progress = namespace["LiveProgress"]("Expert training", 10).start()
+            progress = namespace["LiveProgress"]("Expert training", 10, report_interval=1).start()
             self.assertEqual(output.getvalue(), "")
             progress.update(1, detail="useful")
             progress.finish()
@@ -205,6 +205,8 @@ class PatchGsqMainProgressTests(unittest.TestCase):
 
 def train_all_layers():
         num_layers = model.num_layers if hasattr(model, 'num_layers') else 0
+                layer_start = time.time()
+                elapsed_total = layer_start - run_start
         report_layer(layer_idx, num_layers, "Gumbel-Softmax", time.time())
         trainer.train_layer(layer, train_all, val_all, logger,
                             layer_idx=layer_idx, num_layers=num_layers)
