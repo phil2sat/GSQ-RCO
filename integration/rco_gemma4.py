@@ -358,6 +358,211 @@ class Gemma4Quantizer(UpstreamQuantizer):
             raise ValueError("RCO_CALIBRATION_BATCH_SIZE must be a positive integer.")
         return batch_size
 
+    @staticmethod
+    def _system_memory_available_bytes() -> int:
+        for line in open("/proc/meminfo", "r", encoding="utf-8"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+        return 0
+
+    def _capture_expert_activations(
+        self,
+        block: nn.Module,
+        block_id: int,
+        input_args: list,
+        metadata: list,
+        shared_states: list,
+    ) -> dict:
+        """Run the block once and retain routed expert inputs in bounded host RAM."""
+        expert_count = block.experts.num_experts
+        gate_inputs = [[] for _ in range(expert_count)]
+        down_inputs = [[] for _ in range(expert_count)]
+        hooks = []
+        captured_bytes = 0
+        next_memory_check = 256 * 1024**2
+        max_cache_bytes = int(
+            float(os.environ.get("RCO_EXPERT_ACTIVATION_CACHE_MAX_GIB", "8"))
+            * 1024**3
+        )
+        min_available_bytes = int(
+            float(os.environ.get("RCO_MIN_MEM_AVAILABLE_GIB", "6"))
+            * 1024**3
+        )
+
+        def make_capture_hook(cache: list, expert_id: int, projection: str):
+            def capture_input(_module, inputs):
+                nonlocal captured_bytes, next_memory_check
+                if not inputs or not isinstance(inputs[0], torch.Tensor):
+                    raise RuntimeError(
+                        f"Invalid activation input for expert {expert_id} {projection}."
+                    )
+                activation = inputs[0].detach().to(device="cpu")
+                captured_bytes += activation.numel() * activation.element_size()
+                if captured_bytes > max_cache_bytes:
+                    raise MemoryError(
+                        "RCO expert activation cache exceeded "
+                        f"{max_cache_bytes / (1024**3):.2f} GiB. "
+                        "Reduce RCO_CALIBRATION_TOKENS or increase the explicitly "
+                        "configured RCO_EXPERT_ACTIVATION_CACHE_MAX_GIB limit."
+                    )
+                cache.append(activation)
+                if captured_bytes >= next_memory_check:
+                    available = self._system_memory_available_bytes()
+                    if available and available < min_available_bytes:
+                        raise MemoryError(
+                            "RCO expert activation capture stopped before host swap: "
+                            f"MemAvailable={available / (1024**3):.2f} GiB, "
+                            f"required minimum={min_available_bytes / (1024**3):.2f} GiB."
+                        )
+                    next_memory_check += 256 * 1024**2
+                return None
+            return capture_input
+
+        for expert_id, expert in enumerate(block.experts):
+            hooks.append(
+                expert.gate_proj.register_forward_pre_hook(
+                    make_capture_hook(gate_inputs[expert_id], expert_id, "gate_proj")
+                )
+            )
+            hooks.append(
+                expert.down_proj.register_forward_pre_hook(
+                    make_capture_hook(down_inputs[expert_id], expert_id, "down_proj")
+                )
+            )
+
+        calibration_shared_states = [dict(state) for state in shared_states]
+        capture_wall = time.perf_counter()
+        capture_cpu = time.process_time()
+        try:
+            self._run_block_pass(
+                block,
+                block_id,
+                input_args,
+                metadata,
+                calibration_shared_states,
+            )
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+        gate_token_counts = [sum(int(batch.shape[0]) for batch in batches) for batches in gate_inputs]
+        down_token_counts = [sum(int(batch.shape[0]) for batch in batches) for batches in down_inputs]
+        if gate_token_counts != down_token_counts:
+            raise RuntimeError(
+                "Gemma 4 expert gate/down routing token counts differ during calibration."
+            )
+
+        active_experts = sum(count > 0 for count in gate_token_counts)
+        log_rco_timing(
+            f"expert_activation_capture:layer{block_id}",
+            capture_wall,
+            capture_cpu,
+            device=self.device,
+            details=(
+                f"block_passes=1 sequences={len(input_args)} "
+                f"batch_size={self._calibration_batch_size()} "
+                f"active_experts={active_experts}/{expert_count} "
+                f"captured_gib={captured_bytes / (1024**3):.2f}"
+            ),
+        )
+        print(
+            f"[RCO] Layer {block_id}: one calibration pass captured "
+            f"{captured_bytes / (1024**3):.2f} GiB for {active_experts}/{expert_count} "
+            f"routed experts.",
+            flush=True,
+        )
+        return {
+            "gate_inputs": gate_inputs,
+            "down_inputs": down_inputs,
+            "gate_token_counts": gate_token_counts,
+            "captured_bytes": captured_bytes,
+        }
+
+    def _quantize_cached_experts(
+        self,
+        block: nn.Module,
+        block_id: int,
+        activation_cache: dict,
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+    ) -> None:
+        """Build one expert's Hessians at a time from the single-pass CPU cache."""
+        device = self.device or next(block.parameters()).device
+        gate_inputs = activation_cache["gate_inputs"]
+        down_inputs = activation_cache["down_inputs"]
+        gate_token_counts = activation_cache["gate_token_counts"]
+        expert_count = block.experts.num_experts
+
+        for expert_id, expert in enumerate(block.experts):
+            expert_wall = time.perf_counter()
+            expert_cpu = time.process_time()
+            expert_prefix = f"{self.block_modules}.{block_id}.experts.{expert_id}."
+            layers = {
+                f"{expert_prefix}gate_proj": expert.gate_proj,
+                f"{expert_prefix}up_proj": expert.up_proj,
+                f"{expert_prefix}down_proj": expert.down_proj,
+            }
+            handles = {
+                name: self._create_handle(bitwidth_options, layer)
+                for name, layer in layers.items()
+            }
+
+            hessian_wall = time.perf_counter()
+            hessian_cpu = time.process_time()
+            gate_handle = handles[f"{expert_prefix}gate_proj"]
+            up_handle = handles[f"{expert_prefix}up_proj"]
+            down_handle = handles[f"{expert_prefix}down_proj"]
+
+            for activation in gate_inputs[expert_id]:
+                gate_handle.update(activation.to(device=device, non_blocking=False))
+            if gate_handle.H is not None:
+                # Gate and up receive the exact same hidden-state rows. Reuse
+                # their Hessian instead of repeating the same matrix products.
+                up_handle.H = gate_handle.H.clone()
+                up_handle.num_samples = gate_handle.num_samples
+
+            for activation in down_inputs[expert_id]:
+                down_handle.update(activation.to(device=device, non_blocking=False))
+
+            log_rco_timing(
+                f"expert_hessian_build:layer{block_id}:expert{expert_id}",
+                hessian_wall,
+                hessian_cpu,
+                device=device,
+                details=f"routed_tokens={gate_token_counts[expert_id]}",
+            )
+
+            quant_wall = time.perf_counter()
+            quant_cpu = time.process_time()
+            self._quantize_expert_handles_with_rtn(
+                handles,
+                bitwidth_options,
+                calibration_bitwidth,
+                block_id,
+                expert_id,
+            )
+            del handles
+            gate_inputs[expert_id].clear()
+            down_inputs[expert_id].clear()
+            log_rco_timing(
+                f"expert_total:layer{block_id}:expert{expert_id}",
+                expert_wall,
+                expert_cpu,
+                device=device,
+                details=f"routed_tokens={gate_token_counts[expert_id]}",
+            )
+            if self.verbose and ((expert_id + 1) % 8 == 0 or expert_id + 1 == expert_count):
+                from quant import dist_utils
+                dist_utils.print_on_main(
+                    f"  Quantized experts {expert_id + 1}/{expert_count} "
+                    f"(single-pass activation cache)."
+                )
+
+        activation_cache.clear()
+        del gate_inputs, down_inputs
+        gc.collect()
+        torch.cuda.empty_cache()
+
     def _forward_block_batch(
         self,
         block: nn.Module,
@@ -933,104 +1138,20 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
 
             if isinstance(getattr(block, "experts", None), Gemma4UnfusedExperts):
-                expert_count = block.experts.num_experts
-                expert_group_size = self._resolve_expert_group_size(block_id, expert_count)
-                calibration_batch_size = self._calibration_batch_size()
-                print(
-                    f"[RCO] layer={block_id} expert_groups="
-                    f"{(expert_count + expert_group_size - 1) // expert_group_size} "
-                    f"group_size={expert_group_size} calibration_batch_size={calibration_batch_size}",
-                    flush=True,
+                activation_cache = self._capture_expert_activations(
+                    block,
+                    block_id,
+                    input_args,
+                    metadata,
+                    shared_states,
                 )
-
-                for group_start in range(0, expert_count, expert_group_size):
-                    group_ids = range(
-                        group_start, min(group_start + expert_group_size, expert_count)
-                    )
-                    group_layers = {}
-                    for expert_id in group_ids:
-                        expert_prefix = f"{prefix}experts.{expert_id}."
-                        expert_layers = select_layers(
-                            self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
-                        )
-                        if not expert_layers:
-                            raise RuntimeError(
-                                f"No RCO linear layers found for expert {expert_id} "
-                                f"in decoder block {block_id}."
-                            )
-                        group_layers.update(expert_layers)
-
-                    handles, hooks = self._prepare_hooks_and_handles(
-                        bitwidth_options, group_layers
-                    )
-                    expert_calibration_shared_states = [
-                        dict(state) for state in shared_states
-                    ]
-                    block.experts.calibration_expert_ids = set(group_ids)
-                    group_wall = time.perf_counter()
-                    group_cpu = time.process_time()
-                    try:
-                        self._run_block_pass(
-                            block,
-                            block_id,
-                            input_args,
-                            metadata,
-                            expert_calibration_shared_states,
-                        )
-                    finally:
-                        block.experts.calibration_expert_ids = None
-                        for hook in hooks.values():
-                            hook.remove()
-                    log_rco_timing(
-                        f"expert_group_calibration:layer{block_id}:experts{group_start}-{min(group_start + expert_group_size, expert_count) - 1}",
-                        group_wall,
-                        group_cpu,
-                        device=device,
-                        details=f"sequences={len(input_args)} batch_size={calibration_batch_size}",
-                    )
-
-                    quant_group_wall = time.perf_counter()
-                    quant_group_cpu = time.process_time()
-                    for expert_id in group_ids:
-                        expert_prefix = f"{prefix}experts.{expert_id}."
-                        expert_handles = {
-                            name: handle
-                            for name, handle in handles.items()
-                            if name.startswith(expert_prefix)
-                        }
-                        if not expert_handles:
-                            raise RuntimeError(
-                                f"No RCO handles were created for expert {expert_id} "
-                                f"in decoder block {block_id}."
-                            )
-                        self._quantize_expert_handles_with_rtn(
-                            expert_handles,
-                            bitwidth_options,
-                            calibration_bitwidth,
-                            block_id,
-                            expert_id,
-                        )
-                        for handle_name in expert_handles:
-                            handles.pop(handle_name, None)
-                        del expert_handles
-
-                    log_rco_timing(
-                        f"expert_group_quantization:layer{block_id}:experts{group_start}-{min(group_start + expert_group_size, expert_count) - 1}",
-                        quant_group_wall,
-                        quant_group_cpu,
-                        device=device,
-                    )
-                    del handles, hooks, group_layers
-                    completed_experts = min(group_start + expert_group_size, expert_count)
-                    if self.verbose:
-                        from quant import dist_utils
-                        dist_utils.print_on_main(
-                            f"  Quantized experts {completed_experts}/{expert_count} "
-                            f"in decoder block {block_id} "
-                            f"(group_size={expert_group_size})."
-                        )
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                self._quantize_cached_experts(
+                    block,
+                    block_id,
+                    activation_cache,
+                    bitwidth_options,
+                    calibration_bitwidth,
+                )
 
             # Replay the quantized block in calibration microbatches. This keeps
             # the full sequence workload on the GPU without creating a full-model copy.
