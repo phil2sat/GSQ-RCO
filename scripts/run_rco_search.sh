@@ -27,8 +27,6 @@ export MASTER_PORT="$RCO_MASTER_PORT"
 export GLOO_SOCKET_IFNAME="lo"
 export NCCL_SOCKET_IFNAME="=lo"
 export NCCL_SOCKET_FAMILY="AF_INET"
-printf '[RCO DISTRIBUTED] static IPv4 endpoint %s:%s; Gloo=lo; RCCL=lo/AF_INET\n' \
-  "$MASTER_ADDR" "$MASTER_PORT"
 mkdir -p "$OUTPUT_DIR" "$OFFLOAD_DIR"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
