@@ -1192,6 +1192,169 @@ class Gemma4Quantizer(UpstreamQuantizer):
             )
             shared_states[start:stop] = updated_states
 
+    def _capture_block_outputs(
+        self,
+        block: nn.Module,
+        block_id: int,
+        input_args: list,
+        metadata: list,
+        shared_states: list,
+    ) -> list[torch.Tensor]:
+        """Capture decoder-block outputs on a copy of the same KV-state inputs."""
+        batch_size = self._calibration_batch_size()
+        local_shared = [
+            self._copy_shared_state_to_cpu(state) for state in shared_states
+        ]
+        outputs = []
+        for start in range(0, len(input_args), batch_size):
+            stop = min(start + batch_size, len(input_args))
+            args_batch = input_args[start:stop]
+            output, updated_states = self._forward_block_batch(
+                block,
+                block_id,
+                args_batch,
+                metadata[start:stop],
+                local_shared[start:stop],
+            )
+            if not isinstance(output, torch.Tensor):
+                raise RuntimeError(
+                    f"Decoder layer {block_id} reference pass did not return a tensor."
+                )
+            if not bool(torch.isfinite(output).all().item()):
+                raise RuntimeError(
+                    f"Decoder layer {block_id} reference pass produced NaN/Inf."
+                )
+            offset = 0
+            for sample_args in args_batch:
+                sample_count = int(sample_args[0].shape[0])
+                outputs.append(
+                    output[offset:offset + sample_count].detach().to("cpu").contiguous()
+                )
+                offset += sample_count
+            local_shared[start:stop] = updated_states
+        return outputs
+
+    @staticmethod
+    def _new_output_metric() -> dict:
+        return {
+            "elements": 0,
+            "squared_error_sum": 0.0,
+            "reference_squared_sum": 0.0,
+            "candidate_squared_sum": 0.0,
+            "dot_product_sum": 0.0,
+            "max_abs_error": 0.0,
+        }
+
+    @staticmethod
+    def _update_output_metric(metric: dict, reference: torch.Tensor, candidate: torch.Tensor) -> None:
+        reference = reference.detach().to(device=candidate.device, dtype=torch.float32)
+        candidate = candidate.detach().to(dtype=torch.float32)
+        delta = candidate - reference
+        metric["elements"] += int(delta.numel())
+        metric["squared_error_sum"] += float(delta.square().sum().item())
+        metric["reference_squared_sum"] += float(reference.square().sum().item())
+        metric["candidate_squared_sum"] += float(candidate.square().sum().item())
+        metric["dot_product_sum"] += float((reference * candidate).sum().item())
+        metric["max_abs_error"] = max(
+            metric["max_abs_error"],
+            float(delta.abs().max().item()) if delta.numel() else 0.0,
+        )
+
+    @staticmethod
+    def _finish_output_metric(metric: dict) -> dict:
+        elements = int(metric["elements"])
+        if elements < 1:
+            raise RuntimeError("Cannot finalize an empty layer-output quality metric.")
+        squared_error = float(metric["squared_error_sum"])
+        reference_squared = float(metric["reference_squared_sum"])
+        candidate_squared = float(metric["candidate_squared_sum"])
+        denominator = (reference_squared * candidate_squared) ** 0.5
+        return {
+            "elements": elements,
+            "mse": squared_error / elements,
+            "rmse": squared_error ** 0.5 / (elements ** 0.5),
+            "relative_l2": (
+                squared_error ** 0.5 / reference_squared ** 0.5
+                if reference_squared > 0 else None
+            ),
+            "cosine_similarity": (
+                float(metric["dot_product_sum"]) / denominator
+                if denominator > 0 else None
+            ),
+            "max_abs_error": float(metric["max_abs_error"]),
+        }
+
+    def _capture_gsq_seeded_references(
+        self,
+        block: nn.Module,
+        block_id: int,
+        input_args: list,
+        metadata: list,
+        shared_states: list,
+    ) -> dict | None:
+        """Compare GSQ and FP32 block outputs before RCO modifies GSQ weights."""
+        if os.environ.get("RCO_GSQ_INPUT", "0") != "1":
+            return None
+        if block_id != 0:
+            return None
+
+        base_model_path = os.environ.get("RCO_GSQ_BASE_MODEL")
+        if not base_model_path:
+            raise RuntimeError(
+                "RCO_GSQ_INPUT=1 requires RCO_GSQ_BASE_MODEL for the FP32 reference."
+            )
+        overlay_stream = getattr(self.model, "_rco_stream_loader", None)
+        if overlay_stream is None:
+            raise RuntimeError(
+                "GSQ-seeded quality comparison requires the layer-streamed RCO loader."
+            )
+
+        try:
+            from integration.rco_streaming import Gemma4SafetensorsStream
+        except ImportError:
+            from rco_streaming import Gemma4SafetensorsStream
+
+        module_name = f"{self.block_modules}.{block_id}"
+        if module_name not in overlay_stream.loaded_modules:
+            raise RuntimeError(
+                f"GSQ overlay layer is not resident before quality capture: {module_name}"
+            )
+
+        # The overlay and original checkpoint share the same model structure.
+        # Swap only the active layer's weights to avoid constructing a second model.
+        model_dtype = next(self.model.parameters()).dtype
+        base_stream = Gemma4SafetensorsStream(
+            self.model,
+            base_model_path,
+            model_dtype,
+        )
+        overlay_stream.release_module(module_name)
+        try:
+            base_stream.load_decoder_layer(block_id, self.device)
+            fp32_outputs = self._capture_block_outputs(
+                block, block_id, input_args, metadata, shared_states
+            )
+        finally:
+            if module_name in base_stream.loaded_modules:
+                base_stream.release_module(module_name)
+            overlay_stream.load_decoder_layer(block_id, self.device)
+
+        gsq_outputs = self._capture_block_outputs(
+            block, block_id, input_args, metadata, shared_states
+        )
+        if len(fp32_outputs) != len(gsq_outputs) or len(gsq_outputs) != len(input_args):
+            raise RuntimeError("GSQ/FP32 quality reference sample counts do not match.")
+
+        metric = self._new_output_metric()
+        for reference, candidate in zip(fp32_outputs, gsq_outputs):
+            self._update_output_metric(metric, reference, candidate)
+        return {
+            "fp32_outputs": fp32_outputs,
+            "gsq_outputs": gsq_outputs,
+            "gsq_vs_fp32": self._finish_output_metric(metric),
+            "samples": len(gsq_outputs),
+        }
+
     def _replay_quantized_block(
         self,
         block: nn.Module,
@@ -1199,8 +1362,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
         input_args: list,
         metadata: list,
         shared_states: list,
+        quality_references: dict | None = None,
     ) -> None:
         batch_size = self._calibration_batch_size()
+        hybrid_vs_gsq = self._new_output_metric() if quality_references else None
+        hybrid_vs_fp32 = self._new_output_metric() if quality_references else None
         for start in range(0, len(input_args), batch_size):
             stop = min(start + batch_size, len(input_args))
             args_batch = input_args[start:stop]
@@ -1229,6 +1395,24 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     f"Decoder layer {block_id} replay produced NaN or Inf values."
                 )
 
+            if quality_references is not None:
+                gsq_reference = torch.cat(
+                    [
+                        quality_references["gsq_outputs"][sample_idx]
+                        for sample_idx in range(start, stop)
+                    ],
+                    dim=0,
+                ).to(device=output.device)
+                fp32_reference = torch.cat(
+                    [
+                        quality_references["fp32_outputs"][sample_idx]
+                        for sample_idx in range(start, stop)
+                    ],
+                    dim=0,
+                ).to(device=output.device)
+                self._update_output_metric(hybrid_vs_gsq, gsq_reference, output)
+                self._update_output_metric(hybrid_vs_fp32, fp32_reference, output)
+
             offset = 0
             for local_index, sample_idx in enumerate(range(start, stop)):
                 hidden = args_batch[local_index][0]
@@ -1248,6 +1432,35 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 updated[0].data = sample_output
                 input_args[sample_idx] = tuple(updated)
                 shared_states[sample_idx] = updated_states[local_index]
+
+        if quality_references is not None:
+            self._gsq_rco_quality = {
+                "schema_version": 1,
+                "status": "PASS",
+                "decoder_layer": int(block_id),
+                "seed_model": "GSQ",
+                "candidate_model": "GSQ->RCO",
+                "samples": int(quality_references["samples"]),
+                "evaluation_protocol": (
+                    "Decoder-block output reconstruction on the same C4 calibration "
+                    "sequences and identical layer inputs; this is not end-to-end perplexity."
+                ),
+                "gsq_vs_fp32": quality_references["gsq_vs_fp32"],
+                "gsq_rco_vs_gsq": self._finish_output_metric(hybrid_vs_gsq),
+                "gsq_rco_vs_fp32": self._finish_output_metric(hybrid_vs_fp32),
+                "quality_interpretation": {
+                    "gsq_rco_closer_to_fp32": (
+                        self._finish_output_metric(hybrid_vs_fp32)["relative_l2"]
+                        < quality_references["gsq_vs_fp32"]["relative_l2"]
+                    ),
+                    "lower_relative_l2_is_better": True,
+                },
+                "gsq_run_id": os.environ.get("RCO_GSQ_RUN_ID"),
+                "base_model": os.environ.get("RCO_GSQ_BASE_MODEL"),
+                "calibration_dataset": os.environ.get("RCO_CALIBRATION_DATA", "c4"),
+                "calibration_tokens": int(os.environ.get("RCO_CALIBRATION_TOKENS", "32768")),
+                "sequence_length": int(os.environ.get("RCO_SEQUENCE_LENGTH", "512")),
+            }
 
     def _quant_group(
         self,
