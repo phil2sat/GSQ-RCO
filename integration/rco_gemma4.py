@@ -478,6 +478,94 @@ class Gemma4Quantizer(UpstreamQuantizer):
             "captured_bytes": captured_bytes,
         }
 
+    def _quantize_gate_up_pair(
+        self,
+        handle,
+        expert: Gemma4SingleExpert,
+        expert_prefix: str,
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+    ) -> None:
+        """Quantize gate/up together because they share identical input rows."""
+        from types import SimpleNamespace
+        from quant.quant_utils import QLinear
+        from quant.qparams import save_qparams
+
+        projection_rows = {
+            "gate_proj": slice(0, expert.gate_proj.out_features),
+            "up_proj": slice(expert.gate_proj.out_features, 2 * expert.gate_proj.out_features),
+        }
+        original_layers = {
+            "gate_proj": expert.gate_proj,
+            "up_proj": expert.up_proj,
+        }
+
+        quant_wall = time.perf_counter()
+        quant_cpu = time.process_time()
+        qweight_dict, scale_dict, zero_dict, perm = handle.quantize(bitwidth_options)
+        log_rco_timing(
+            f"fastobq:{expert_prefix}gate_up_pair",
+            quant_wall,
+            quant_cpu,
+            device=self.device,
+        )
+
+        write_wall = time.perf_counter()
+        write_cpu = time.process_time()
+        for projection, rows in projection_rows.items():
+            module_name = f"{expert_prefix}{projection}"
+            layer_save_dir = os.path.join(self.save_dir, module_name)
+            os.makedirs(layer_save_dir, exist_ok=True)
+            original_layer = original_layers[projection]
+            save_handle = SimpleNamespace(
+                quantizer_dict=handle.quantizer_dict,
+                group_size=handle.group_size,
+                d_col=handle.d_col,
+                W_shape=tuple(original_layer.weight.shape),
+                W_dtype=original_layer.weight.dtype,
+                act_order=handle.act_order,
+            )
+
+            for bits in bitwidth_options:
+                qweight = qweight_dict[bits][rows, :]
+                scales = scale_dict[bits][rows, :]
+                zeros = zero_dict[bits][rows, :]
+                qlayer = QLinear(
+                    qweight,
+                    scales,
+                    zeros,
+                    bias=original_layer.bias,
+                    perm=perm,
+                    bits=8 if bits > 4 else 4,
+                )
+                torch.save(
+                    qlayer.get_weight().cpu(),
+                    os.path.join(layer_save_dir, f"{int(bits)}.pth"),
+                )
+                save_qparams(
+                    layer_save_dir,
+                    bits=int(bits),
+                    qweight=qweight,
+                    scales=scales,
+                    zeros=zeros,
+                    perm=perm,
+                    handle=save_handle,
+                )
+                if bits == calibration_bitwidth:
+                    setattr(expert, projection, qlayer)
+
+        log_rco_timing(
+            f"artifact_write:{expert_prefix}gate_up_pair",
+            write_wall,
+            write_cpu,
+            device=self.device,
+            details=f"bitwidths={','.join(str(bits) for bits in bitwidth_options)}",
+        )
+
+        handle.W = handle.layer.weight
+        handle.H = None
+        handle.num_samples = 0
+
     def _quantize_cached_experts(
         self,
         block: nn.Module,
@@ -497,51 +585,77 @@ class Gemma4Quantizer(UpstreamQuantizer):
             expert_wall = time.perf_counter()
             expert_cpu = time.process_time()
             expert_prefix = f"{self.block_modules}.{block_id}.experts.{expert_id}."
-            layers = {
-                f"{expert_prefix}gate_proj": expert.gate_proj,
-                f"{expert_prefix}up_proj": expert.up_proj,
-                f"{expert_prefix}down_proj": expert.down_proj,
-            }
-            handles = {
-                name: self._create_handle(bitwidth_options, layer)
-                for name, layer in layers.items()
-            }
+            if gate_token_counts[expert_id] == 0:
+                handles = {
+                    f"{expert_prefix}gate_proj": self._create_handle(
+                        bitwidth_options, expert.gate_proj
+                    ),
+                    f"{expert_prefix}up_proj": self._create_handle(
+                        bitwidth_options, expert.up_proj
+                    ),
+                    f"{expert_prefix}down_proj": self._create_handle(
+                        bitwidth_options, expert.down_proj
+                    ),
+                }
+                self._quantize_expert_handles_with_rtn(
+                    handles,
+                    bitwidth_options,
+                    calibration_bitwidth,
+                    block_id,
+                    expert_id,
+                )
+                del handles
+            else:
+                combined_layer = nn.Linear(
+                    expert.gate_proj.in_features,
+                    expert.gate_proj.out_features * 2,
+                    bias=False,
+                    device="meta",
+                    dtype=expert.gate_proj.weight.dtype,
+                )
+                combined_layer.weight = nn.Parameter(
+                    torch.cat(
+                        (
+                            expert.gate_proj.weight.detach(),
+                            expert.up_proj.weight.detach(),
+                        ),
+                        dim=0,
+                    ),
+                    requires_grad=False,
+                )
+                gate_up_handle = self._create_handle(bitwidth_options, combined_layer)
+                down_handle = self._create_handle(bitwidth_options, expert.down_proj)
 
-            hessian_wall = time.perf_counter()
-            hessian_cpu = time.process_time()
-            gate_handle = handles[f"{expert_prefix}gate_proj"]
-            up_handle = handles[f"{expert_prefix}up_proj"]
-            down_handle = handles[f"{expert_prefix}down_proj"]
+                hessian_wall = time.perf_counter()
+                hessian_cpu = time.process_time()
+                for activation in gate_inputs[expert_id]:
+                    gate_up_handle.update(activation.to(device=device, non_blocking=False))
+                for activation in down_inputs[expert_id]:
+                    down_handle.update(activation.to(device=device, non_blocking=False))
+                log_rco_timing(
+                    f"expert_hessian_build:layer{block_id}:expert{expert_id}",
+                    hessian_wall,
+                    hessian_cpu,
+                    device=device,
+                    details=f"routed_tokens={gate_token_counts[expert_id]} gate_up_hessian_shared=1",
+                )
 
-            for activation in gate_inputs[expert_id]:
-                gate_handle.update(activation.to(device=device, non_blocking=False))
-            if gate_handle.H is not None:
-                # Gate and up receive the exact same hidden-state rows. Reuse
-                # their Hessian instead of repeating the same matrix products.
-                up_handle.H = gate_handle.H.clone()
-                up_handle.num_samples = gate_handle.num_samples
+                self._quantize_gate_up_pair(
+                    gate_up_handle,
+                    expert,
+                    expert_prefix,
+                    bitwidth_options,
+                    calibration_bitwidth,
+                )
+                self._quantize_expert_handles_with_rtn(
+                    {f"{expert_prefix}down_proj": down_handle},
+                    bitwidth_options,
+                    calibration_bitwidth,
+                    block_id,
+                    expert_id,
+                )
+                del gate_up_handle, down_handle, combined_layer
 
-            for activation in down_inputs[expert_id]:
-                down_handle.update(activation.to(device=device, non_blocking=False))
-
-            log_rco_timing(
-                f"expert_hessian_build:layer{block_id}:expert{expert_id}",
-                hessian_wall,
-                hessian_cpu,
-                device=device,
-                details=f"routed_tokens={gate_token_counts[expert_id]}",
-            )
-
-            quant_wall = time.perf_counter()
-            quant_cpu = time.process_time()
-            self._quantize_expert_handles_with_rtn(
-                handles,
-                bitwidth_options,
-                calibration_bitwidth,
-                block_id,
-                expert_id,
-            )
-            del handles
             gate_inputs[expert_id].clear()
             down_inputs[expert_id].clear()
             log_rco_timing(
