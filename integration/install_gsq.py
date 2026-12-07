@@ -67,6 +67,7 @@ def patch_progress_reporter(source: str) -> str:
             "_OUTPUT_LOCK = threading.Lock()\n_ACTIVE_PROGRESS = None",
             1,
         )
+    source = source.replace("_TTY_PROGRESS_WIDTH = 0\\n", "")
     marker = "\ndef report_layer("
     live_progress = '''
 
