@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/runtime.sh"
+gsq_rco_log_stage "${BASH_SOURCE[0]}"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_DIR="${RCO_BUILD_DIR:-/server/models/gemma4-gsq-rco/rco-hf}"
 OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/server/models/gemma4-gsq-rco/gguf-work}"
