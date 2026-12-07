@@ -35,6 +35,8 @@ class GsqRcoQualityTests(unittest.TestCase):
             "seed_model": "GSQ",
             "candidate_model": "GSQ->RCO",
             "samples": 64,
+            "rco_calibration_bitwidth": 4,
+            "rco_candidate_bitwidths": [3, 4, 5, 8],
             "evaluation_protocol": "Layer-0 output reconstruction on C4 inputs.",
             "gsq_vs_fp32": metric(gsq_error),
             "gsq_rco_vs_gsq": metric(0.10),
