@@ -47,10 +47,10 @@ def _replace_function(source: str, function_name: str, next_function: str, repla
 
 def patch_progress_reporter(source: str) -> str:
     """Add a live progress ticker and distinguish active from completed layers."""
-    if "import sys\\n" not in source:
-        source = source.replace("import os\\n", "import os\\nimport sys\\nimport threading\\nimport time\\n", 1)
+    if "import sys\n" not in source:
+        source = source.replace("import os\n", "import os\nimport sys\nimport threading\nimport time\n", 1)
     if "_OUTPUT_LOCK = threading.Lock()" not in source:
-        source = source.replace('_SEP = "─" * 60', '_SEP = "─" * 60\\n_OUTPUT_LOCK = threading.Lock()\\n_TTY_PROGRESS_WIDTH = 0', 1)
+        source = source.replace('_SEP = "─" * 60', '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()\n_TTY_PROGRESS_WIDTH = 0', 1)
     if "class LiveProgress:" not in source:
         marker = "\ndef report_layer("
         live_progress = '''
