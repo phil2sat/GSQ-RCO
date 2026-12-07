@@ -43,11 +43,27 @@ def _atomic_write(path: Path, payload: dict) -> None:
 
 
 def compare(gsq_audit: dict, rco_audit: dict) -> dict:
+    if gsq_audit.get("algorithm") != "GSQ":
+        raise RuntimeError("The first audit report is not a GSQ audit.")
     quality = rco_audit.get("quality_comparison")
     if not isinstance(quality, dict) or quality.get("status") != "PASS":
         raise RuntimeError(
             "RCO audit has no successful GSQ-to-RCO layer quality comparison. "
             "Run RCO with RCO_INPUT_GSQ=1."
+        )
+
+    gsq_layer = int(gsq_audit.get("decoder_layer", -1))
+    rco_layer = int(rco_audit.get("decoder_layer", -1))
+    quality_layer = int(quality.get("decoder_layer", -1))
+    if gsq_layer != rco_layer or gsq_layer != quality_layer:
+        raise RuntimeError(
+            "GSQ audit, RCO audit, and quality report refer to different decoder layers."
+        )
+    gsq_audit_run_id = gsq_audit.get("run_id")
+    quality_run_id = quality.get("gsq_run_id")
+    if gsq_audit_run_id and quality_run_id and gsq_audit_run_id != quality_run_id:
+        raise RuntimeError(
+            f"GSQ run ID mismatch: audit={gsq_audit_run_id}, RCO quality={quality_run_id}"
         )
 
     required_metrics = (
@@ -75,8 +91,8 @@ def compare(gsq_audit: dict, rco_audit: dict) -> dict:
         "schema_version": 1,
         "status": "PASS",
         "comparison": "GSQ vs GSQ->RCO",
-        "decoder_layer": int(quality["decoder_layer"]),
-        "gsq_run_id": quality.get("gsq_run_id"),
+        "decoder_layer": quality_layer,
+        "gsq_run_id": quality_run_id or gsq_audit_run_id,
         "samples": int(quality["samples"]),
         "evaluation_protocol": quality["evaluation_protocol"],
         "metrics": {
@@ -85,9 +101,7 @@ def compare(gsq_audit: dict, rco_audit: dict) -> dict:
             "gsq_rco_vs_fp32": quality["gsq_rco_vs_fp32"],
         },
         "relative_l2_improvement_percent": improvement_percent,
-        "gsq_rco_closer_to_fp32": bool(
-            quality["quality_interpretation"]["gsq_rco_closer_to_fp32"]
-        ),
+        "gsq_rco_closer_to_fp32": hybrid_relative < gsq_relative,
         "lower_relative_l2_is_better": True,
         "audit_status": {
             "gsq": gsq_audit["status"],
