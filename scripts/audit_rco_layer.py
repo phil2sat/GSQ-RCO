@@ -477,7 +477,7 @@ def main() -> int:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as output:
             json.dump(summary, output, indent=2, sort_keys=True)
-            output.write("\\n")
+            output.write("\n")
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, audit_output)
