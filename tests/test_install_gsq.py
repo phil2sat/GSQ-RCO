@@ -82,7 +82,7 @@ def report_gptq_calib(j, total, elapsed):
 '''
         patched = patch_progress_reporter(source)
         self.assertIn('open("/dev/tty"', patched)
-        self.assertIn('self.stream.write("\\\\r\\\\x1b[2K" + line)', patched)
+        self.assertIn('self.stream.write("\\r\\x1b[2K" + line)', patched)
         self.assertIn("if self.interactive:", patched)
         self.assertNotIn("def __init__(self):", patched)
 
