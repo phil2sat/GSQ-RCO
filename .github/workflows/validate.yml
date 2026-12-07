@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python sources
-        run: python -m compileall -q integration tests
+        run: python -m compileall -q integration scripts tests
       - name: Validate shell syntax
         run: |
           bash -n bootstrap.sh
@@ -22,6 +22,8 @@ jobs:
           done
       - name: Validate RCO distributed network binding
         run: python -m unittest discover -s tests -p 'test_rco_launcher_config.py'
+      - name: Validate GSQ/RCO quality comparison
+        run: python -m unittest discover -s tests -p 'test_gsq_rco_quality.py'
       - name: Validate GGUF tensor override format
         run: |
           python - <<'PY'
