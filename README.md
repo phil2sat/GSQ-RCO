@@ -477,6 +477,12 @@ Run the complete first-layer experiment with one command:
 bash scripts/run_gsq_rco_layer0.sh
 ```
 
+Resume the same experiment after an interruption, using the original GSQ run ID and the existing per-run RCO database:
+
+```bash
+GSQ_RESUME=1 GSQ_RUN_ID=<run_id> RCO_RESUME=1 bash scripts/run_gsq_rco_layer0.sh
+```
+
 The script performs four ordered stages:
 
 1. Run GSQ with the production configuration, stopping after decoder layer 0.
