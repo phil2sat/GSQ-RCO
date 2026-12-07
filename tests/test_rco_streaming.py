@@ -5,13 +5,21 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+import sys
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "integration") not in sys.path:
+    sys.path.insert(0, str(ROOT / "integration"))
+
 from integration.rco_streaming import Gemma4SafetensorsStream
+from run_rco import patch_rco_quantizer_source
 
 
 class TinyStreamModel(nn.Module):
@@ -83,6 +91,34 @@ class Gemma4SafetensorsStreamTests(unittest.TestCase):
             stream.release_module("model.language_model.layers.0")
             self.assertTrue(model.model.language_model.layers[0].weight.is_meta)
             self.assertTrue(model.model.language_model.layers[1].weight.is_meta)
+
+
+class Gemma4QuantizerPatchTests(unittest.TestCase):
+    def test_patch_uses_streaming_loader_and_is_idempotent(self):
+        upstream = """    model = AutoModelForCausalLM.from_pretrained(
+        args.model_name_or_path,
+        trust_remote_code=True,
+        torch_dtype=args.dtype,
+        low_cpu_mem_usage=args.low_cpu_mem_usage,
+        attn_implementation=args.attn_implementation,
+    )
+    print(model)
+    if not args.cpu_offload_modules:
+        model = model.to(device)
+    # Tokenizer
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_name or args.model_name_or_path, use_fast=False)
+    # Load calibration data
+    args.calibration_sequence_length = args.calibration_sequence_length or model.config.max_position_embeddings
+    calibration_data = get_data(
+        args.calibration_data, args.calibration_tokens, args.calibration_sequence_length, tokenizer, train=True
+    )
+"""
+        patched = patch_rco_quantizer_source(upstream)
+        self.assertIn("load_gemma4_streamed_model", patched)
+        self.assertIn("attn_implementation=args.attn_implementation", patched)
+        self.assertIn("text_config.max_position_embeddings", patched)
+        self.assertNotIn("AutoModelForCausalLM.from_pretrained", patched)
+        self.assertEqual(patch_rco_quantizer_source(patched), patched)
 
 
 if __name__ == "__main__":
