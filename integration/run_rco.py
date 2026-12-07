@@ -263,34 +263,36 @@ def _force_ipv4_process_group() -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     original_init_process_group = dist.init_process_group
 
-    def init_process_group(
-        backend=None,
-        init_method=None,
-        timeout=None,
-        world_size=-1,
-        rank=-1,
-        store=None,
-        group_name="",
-    ):
+    def init_process_group(*args, **kwargs):
+        positional = list(args)
+
+        def get_argument(name, index, default=None):
+            if len(positional) > index:
+                return positional[index]
+            return kwargs.get(name, default)
+
+        def set_argument(name, index, value):
+            if len(positional) > index:
+                positional[index] = value
+                kwargs.pop(name, None)
+            else:
+                kwargs[name] = value
+
+        store = get_argument("store", 5)
+        init_method = get_argument("init_method", 1)
         if store is None:
             port = os.environ.get("MASTER_PORT", "29500")
             if init_method in (None, "env://"):
-                init_method = f"tcp://127.0.0.1:{port}"
-                rank = int(os.environ.get("RANK", "0"))
-                world_size = int(os.environ.get("WORLD_SIZE", "1"))
+                set_argument("init_method", 1, f"tcp://127.0.0.1:{port}")
+                set_argument("rank", 4, int(os.environ.get("RANK", "0")))
+                set_argument("world_size", 3, int(os.environ.get("WORLD_SIZE", "1")))
             elif init_method.startswith("tcp://localhost:"):
-                init_method = init_method.replace(
-                    "tcp://localhost:", "tcp://127.0.0.1:", 1
+                set_argument(
+                    "init_method",
+                    1,
+                    init_method.replace("tcp://localhost:", "tcp://127.0.0.1:", 1),
                 )
-        return original_init_process_group(
-            backend=backend,
-            init_method=init_method,
-            timeout=timeout,
-            world_size=world_size,
-            rank=rank,
-            store=store,
-            group_name=group_name,
-        )
+        return original_init_process_group(*positional, **kwargs)
 
     dist.init_process_group = init_process_group
     print(
