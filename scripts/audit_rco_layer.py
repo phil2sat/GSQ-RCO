@@ -91,6 +91,7 @@ class AuditProgress:
         self.last_reported = 0
         self.report_step = max(1, total // 64)
         self.lock = threading.Lock()
+        self.output_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._heartbeat, daemon=True)
 
@@ -127,12 +128,16 @@ class AuditProgress:
             eta = f"{remaining:.0f}s"
         else:
             eta = "calculating"
-        print(
-            f"[RCO AUDIT] {label}: {completed}/{self.total} "
-            f"({percentage:.1f}%) | {rate:.2f} pairs/s | "
-            f"elapsed={elapsed:.0f}s | ETA={eta} | current={current}",
-            flush=True,
-        )
+        # Keep the live progress display on one terminal line.
+        # A final newline is emitted only when the audit completes.
+        with self.output_lock:
+            print(
+                f"\r[RCO AUDIT] {label}: {completed}/{self.total} "
+                f"({percentage:.1f}%) | {rate:.2f} pairs/s | "
+                f"elapsed={elapsed:.0f}s | ETA={eta} | current={current}",
+                end="\n" if label == "complete" else "",
+                flush=True,
+            )
 
     def _heartbeat(self) -> None:
         while not self.stop_event.wait(self.interval_seconds):
