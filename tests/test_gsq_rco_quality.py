@@ -54,6 +54,8 @@ class GsqRcoQualityTests(unittest.TestCase):
         rco_audit = {
             "status": "PASS",
             "decoder_layer": 0,
+            "input_mode": "GSQ-seeded",
+            "gsq_run_id": "test-run",
             "candidate_and_qparams_pairs_verified": 1536,
             "quality_comparison": quality,
             "database": "/tmp/rco-db",
