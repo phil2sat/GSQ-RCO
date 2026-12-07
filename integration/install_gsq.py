@@ -227,7 +227,7 @@ def _close_progress_line():
 
 
 def patch_gsq_main_progress(source: str) -> str:
-    """Use the requested layer limit and report completion after checkpointing."""
+    """Use the requested layer limit and report completion after all layer work."""
     old_import = '''from src.utils.progress_reporter import (
     report_layer, report_gptq_done, report_throughput, report_pipeline,
 )'''
@@ -258,18 +258,35 @@ def patch_gsq_main_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream throughput report call.")
         source = source.replace(old_throughput, new_throughput, 1)
 
+    # A layer is complete only after activation refresh and model offload have finished.
     save_block = '''                    save_progress(config.training.checkpoint_dir, layer_idx,
+                                  run_id=run_id, wandb_run_id=wandb_run_id)
+                    report_layer_complete(layer_idx, progress_total_layers)'''
+    plain_save_block = '''                    save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)'''
-    complete_block = save_block + "\n                    report_layer_complete(layer_idx, progress_total_layers)"
-    if complete_block not in source:
-        if save_block not in source:
-            raise SystemExit("Could not locate the upstream layer checkpoint progress write.")
-        source = source.replace(save_block, complete_block, 1)
+    if save_block in source:
+        source = source.replace(save_block, plain_save_block, 1)
+
+    offload_block = '''            model.offload_to_meta(current_layer)
+
+            if max_layers is not None and count >= max_layers:'''
+    completed_offload_block = '''            model.offload_to_meta(current_layer)
+
+            if needs_training and not is_already_done and GLOBAL_RANK == 0:
+                report_layer_complete(layer_idx, progress_total_layers)
+
+            if max_layers is not None and count >= max_layers:'''
+    if completed_offload_block not in source:
+        if offload_block not in source:
+            raise SystemExit("Could not locate the upstream layer offload boundary.")
+        source = source.replace(offload_block, completed_offload_block, 1)
     return source
 
 
 def patch_gsq_trainer_progress(source: str) -> str:
     """Track validation batches and optimizer steps while expensive work is running."""
+    source = "\n".join(line.rstrip() for line in source.splitlines()) + "\n"
+
     old_import = "from src.utils.progress_reporter import report_gumbel_epoch, report_gumbel_step, report_pipeline"
     new_import = "from src.utils.progress_reporter import LiveProgress, report_gumbel_epoch, report_pipeline"
     if new_import not in source:
@@ -287,21 +304,16 @@ def patch_gsq_trainer_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream Gumbel step-report interval.")
         source = source.replace(old_interval, new_interval, 1)
 
-    old_validation = '''                with torch.no_grad():
-                    for batch_idx in range(num_batches):
-                        start_idx = batch_idx*batch_size
-                        end_idx = min((batch_idx+1)*batch_size,num_samples)
-
-                        val_soft_loss, val_hard_loss = self.validation_step(
-                            val_all['input'][start_idx:end_idx],
-                            temperature,
-                            scale,
-                            micro
-                        )
-                        val_soft_losses.append(val_soft_loss)
-                        val_hard_losses.append(val_hard_loss)
-'''
-    new_validation = '''                validation_progress = (
+    initial_pattern = re.compile(
+        r"(?ms)^                num_batches = \(val_all\['input'\]\.shape\[0\].*?"
+        r"(?=^            epoch_losses = \[\])"
+    )
+    if "Layer {layer_name} | Initial validation" not in source:
+        initial_match = initial_pattern.search(source)
+        if initial_match is None:
+            raise SystemExit("Could not locate the upstream initial validation loop.")
+        initial_validation = '''                num_batches = (val_all['input'].shape[0] + batch_size - 1) // batch_size
+                validation_progress = (
                     LiveProgress(
                         f"Layer {layer_name} | Initial validation",
                         num_batches,
@@ -335,16 +347,14 @@ def patch_gsq_trainer_progress(source: str) -> str:
                 finally:
                     if validation_progress is not None:
                         validation_progress.close()
+
+
 '''
-    # Use the reporter's own elapsed display; no private formatter is imported into trainer.
-    new_validation = new_validation.replace(
-        'detail=f"elapsed {_fmt_time_placeholder(time.monotonic() - validation_start)}",',
-        'detail="validation batch complete",',
-    )
-    if new_validation not in source:
-        if old_validation not in source:
-            raise SystemExit("Could not locate the upstream initial validation loop.")
-        source = source.replace(old_validation, new_validation, 1)
+        source = (
+            source[:initial_match.start()]
+            + initial_validation
+            + source[initial_match.end():]
+        )
 
     training_start_marker = "            epoch_losses = []\n            epoch_start = time.time()"
     training_start_replacement = """            epoch_losses = []
@@ -364,34 +374,34 @@ def patch_gsq_trainer_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream Gumbel epoch training loop.")
         source = source.replace(training_start_marker, training_start_replacement, 1)
 
-    old_step_report = '''                if self.global_rank == 0:
-                    report_gumbel_step(step, num_training_steps, loss,
-                                       interval=step_report_interval)'''
-    new_step_report = '''                if training_progress is not None:
+    step_pattern = re.compile(
+        r"(?m)^                if self\.global_rank == 0:\n"
+        r"                    report_gumbel_step\(step, num_training_steps, loss,\n"
+        r"\s+interval=step_report_interval\)"
+    )
+    if "training_progress.update(" not in source:
+        source, count = step_pattern.subn(
+            '''                if training_progress is not None:
                     training_progress.update(
                         len(epoch_losses),
                         detail=f"loss={loss:.2e}",
-                    )'''
-    if new_step_report not in source:
-        if old_step_report not in source:
+                    )''',
+            source,
+            count=1,
+        )
+        if count != 1:
             raise SystemExit("Could not locate the upstream Gumbel optimizer-step report.")
-        source = source.replace(old_step_report, new_step_report, 1)
 
-    old_final_validation = '''            with torch.no_grad():
-                for batch_idx in range(num_batches):
-                    start_idx = batch_idx*batch_size
-                    end_idx = min((batch_idx+1)*batch_size,val_all['input'].shape[0])
-
-                    val_soft_loss, val_hard_loss = self.validation_step(
-                        val_all['input'][start_idx:end_idx],
-                        temperature,
-                        scale,
-                        micro
-                    )
-                    val_soft_losses.append(val_soft_loss)
-                    val_hard_losses.append(val_hard_loss)
-'''
-    new_final_validation = '''            if training_progress is not None:
+    final_pattern = re.compile(
+        r"(?ms)^            num_batches = \(val_all\['input'\]\.shape\[0\].*?"
+        r"(?=^            avg_train_loss = )"
+    )
+    if "Layer {layer_name} | Validation epoch" not in source:
+        final_match = final_pattern.search(source)
+        if final_match is None:
+            raise SystemExit("Could not locate the upstream final validation loop.")
+        final_validation = '''            num_batches = (val_all['input'].shape[0] + batch_size - 1) // batch_size
+            if training_progress is not None:
                 training_progress.close()
             validation_progress = (
                 LiveProgress(
@@ -427,11 +437,14 @@ def patch_gsq_trainer_progress(source: str) -> str:
             finally:
                 if validation_progress is not None:
                     validation_progress.close()
+
+
 '''
-    if new_final_validation not in source:
-        if old_final_validation not in source:
-            raise SystemExit("Could not locate the upstream final validation loop.")
-        source = source.replace(old_final_validation, new_final_validation, 1)
+        source = (
+            source[:final_match.start()]
+            + final_validation
+            + source[final_match.end():]
+        )
     return source
 
 
