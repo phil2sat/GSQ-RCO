@@ -78,6 +78,7 @@ class LiveProgress:
         self.label = str(label)
         self.total = max(1, int(total))
         self.unit = unit
+        self.report_step = max(1, int(report_interval))
         self.started = time.monotonic()
         self.completed = 0
         self.current = "starting"
@@ -90,7 +91,6 @@ class LiveProgress:
         self.owns_stream = False
         self.stream = self._open_progress_stream()
         self.interactive = bool(getattr(self.stream, "isatty", lambda: False)())
-        self.report_step = max(1, self.total // (64 if self.interactive else 20))
         self.terminal_width = self._terminal_width()
 
     def _open_progress_stream(self):
@@ -109,7 +109,7 @@ class LiveProgress:
 
     def _terminal_width(self):
         try:
-            return max(40, os.get_terminal_size(self.stream.fileno()).columns - 1)
+            return max(1, os.get_terminal_size(self.stream.fileno()).columns - 1)
         except (AttributeError, OSError):
             return 100
 
@@ -154,19 +154,20 @@ class LiveProgress:
     def _render(self, completed, current):
         """Build a line with fixed columns and exactly one terminal row of width."""
         width = self.terminal_width
-        label_width = 18
-        rate_width = 13
+        label_width = 16
+        bar_max_width = 16
+        rate_width = 12
         count_width = 11
         percent_width = 6
         timing_width = 17
         fixed_width = (
-            4 + label_width + 1
+            4 + label_width + 1 + 1
             + percent_width + 1
             + count_width + 1
             + rate_width + 1
             + timing_width + 1
         )
-        bar_width = max(4, min(24, width - fixed_width))
+        bar_width = max(1, min(bar_max_width, width - fixed_width))
         detail_width = max(0, width - fixed_width - bar_width)
 
         elapsed_seconds = max(time.monotonic() - self.started, 0.001)
@@ -184,15 +185,12 @@ class LiveProgress:
         filled = min(bar_width, int(bar_width * percentage / 100.0))
         bar = "━" * filled + "─" * (bar_width - filled)
         percent_text = f"{percentage:5.1f}%"
-        count_text = f"{completed:>5,}/{self.total:>5,}"
+        count_text = f"{completed:05d}/{self.total:05d}"
         rate_unit = "step/s" if self.unit == "steps" else "batch/s"
-        rate_text = f"{rate:>5.2f} {rate_unit}"
+        rate_text = f"{rate:>4.2f} {rate_unit}"
         timing_text = f"{elapsed}<{eta}"
         detail_text = str(current).replace("\\n", " ").strip()
-        if detail_width:
-            detail_text = detail_text[:detail_width].ljust(detail_width)
-        else:
-            detail_text = ""
+        detail_text = detail_text[:detail_width].ljust(detail_width)
 
         plain_line = (
             f"GSQ {label} {bar} {percent_text} {count_text} "
