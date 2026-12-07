@@ -56,7 +56,6 @@ class Gemma4UnfusedExperts(nn.ModuleList):
     def __init__(self, experts: List[Gemma4SingleExpert], act_fn):
         super().__init__(experts)
         self.num_experts = len(experts)
-        self.calibration_expert_ids = None
         object.__setattr__(self, "act_fn", act_fn)
 
     def forward(
@@ -73,11 +72,6 @@ class Gemma4UnfusedExperts(nn.ModuleList):
 
         for expert_tensor in expert_hits:
             expert_id = int(expert_tensor.item())
-            if (
-                self.calibration_expert_ids is not None
-                and expert_id not in self.calibration_expert_ids
-            ):
-                continue
             top_k_pos, token_ids = torch.where(expert_mask[expert_id])
             expert_input = hidden_states.index_select(0, token_ids)
             expert_output = self[expert_id](expert_input)
@@ -726,49 +720,6 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 shared_states[start:stop],
             )
             shared_states[start:stop] = updated_states
-
-    def _resolve_expert_group_size(self, block_id: int, expert_count: int) -> int:
-        requested = os.environ.get("RCO_EXPERT_CALIBRATION_GROUP_SIZE", "auto").strip().lower()
-        if requested != "auto":
-            try:
-                group_size = int(requested)
-            except ValueError as error:
-                raise ValueError(
-                    "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer or 'auto'."
-                ) from error
-            if group_size < 1:
-                raise ValueError(
-                    "RCO_EXPERT_CALIBRATION_GROUP_SIZE must be a positive integer or 'auto'."
-                )
-            return min(group_size, expert_count)
-
-        expert_prefix = f"{self.block_modules}.{block_id}.experts.0."
-        expert_layers = select_layers(
-            self.model, expert_prefix, self.quantizable_modules, LINEAR_LAYERS
-        )
-        if not expert_layers:
-            raise RuntimeError(f"Cannot estimate Hessian memory for {expert_prefix}")
-        hessian_bytes_per_expert = sum(
-            int(layer.weight[0].numel()) ** 2 * 4
-            for layer in expert_layers.values()
-        )
-        device = torch.device(self.device or "cuda:0")
-        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-        reserve_gib = float(os.environ.get("RCO_EXPERT_HESSIAN_RESERVED_GIB", "4"))
-        usable_bytes = max(0, free_bytes - int(reserve_gib * 1024**3))
-        estimated_group = max(1, min(expert_count, usable_bytes // hessian_bytes_per_expert))
-        if estimated_group < expert_count:
-            estimated_group = max(1, (estimated_group // 8) * 8)
-        estimated_gib = estimated_group * hessian_bytes_per_expert / (1024**3)
-        print(
-            f"[RCO] Hessian-aware expert grouping: group_size={estimated_group}, "
-            f"estimated_hessian_gib={estimated_gib:.2f}, "
-            f"free_vram_gib={free_bytes / (1024**3):.2f}, "
-            f"reserved_gib={reserve_gib:.2f}, "
-            f"gpu_total_gib={total_bytes / (1024**3):.2f}",
-            flush=True,
-        )
-        return estimated_group
 
     def _replay_quantized_block(
         self,
