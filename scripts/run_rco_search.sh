@@ -4,8 +4,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/runtime.sh"
 
-# Suppress non-actionable PyTorch C++ warnings in the console output.
-export TORCH_CPP_LOG_LEVEL=ERROR
 gsq_rco_log_stage "${BASH_SOURCE[0]}"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
