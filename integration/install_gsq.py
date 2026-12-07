@@ -58,7 +58,13 @@ def patch_progress_reporter(source: str) -> str:
     if "_OUTPUT_LOCK = threading.Lock()" not in source:
         source = source.replace(
             '_SEP = "─" * 60',
-            '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()\n_ACTIVE_PROGRESS = None',
+            '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()',
+            1,
+        )
+    if "_ACTIVE_PROGRESS = None" not in source:
+        source = source.replace(
+            "_OUTPUT_LOCK = threading.Lock()",
+            "_OUTPUT_LOCK = threading.Lock()\n_ACTIVE_PROGRESS = None",
             1,
         )
     marker = "\ndef report_layer("
@@ -284,7 +290,14 @@ def report_layer_complete(layer_idx, num_layers):
 
 
 '''
-    if "def _close_progress_line():" not in source:
+    if "def _close_progress_line():" in source:
+        source = _replace_function(
+            source,
+            "_close_progress_line",
+            "report_layer",
+            close_helper,
+        )
+    else:
         marker = "\ndef report_layer("
         if marker not in source:
             raise SystemExit("Could not locate the report_layer() insertion point.")
