@@ -254,6 +254,12 @@ def patch_gsq_main_progress(source: str) -> str:
         "report_layer(layer_idx, num_layers,",
         "report_layer(layer_idx, progress_total_layers,",
     )
+
+    # Keep trainer labels aligned with the selected layer limit.
+    source = source.replace(
+        "layer_idx=layer_idx, num_layers=num_layers)",
+        "layer_idx=layer_idx, num_layers=progress_total_layers)",
+    )
     throughput_pattern = re.compile(
         r"(?m)^([ \t]*)layer_idx, num_layers, layer_time, gptq_time, train_time,"
     )
