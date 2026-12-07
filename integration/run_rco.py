@@ -257,11 +257,13 @@ def patch_rco_quantizer_source(source: str) -> str:
     return source
 
 def _force_ipv4_process_group() -> None:
-    """Force every env:// process-group initialization onto IPv4 loopback."""
+    """Force process-group and direct TCPStore creation onto IPv4 loopback."""
     import torch.distributed as dist
+    import torch.distributed.distributed_c10d as c10d
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     original_init_process_group = dist.init_process_group
+    original_tcp_store = c10d.TCPStore
 
     def init_process_group(*args, **kwargs):
         positional = list(args)
@@ -286,18 +288,49 @@ def _force_ipv4_process_group() -> None:
                 set_argument("init_method", 1, f"tcp://127.0.0.1:{port}")
                 set_argument("rank", 4, int(os.environ.get("RANK", "0")))
                 set_argument("world_size", 3, int(os.environ.get("WORLD_SIZE", "1")))
-            elif init_method.startswith("tcp://localhost:"):
+            elif isinstance(init_method, str) and init_method.startswith("tcp://localhost:"):
                 set_argument(
                     "init_method",
                     1,
                     init_method.replace("tcp://localhost:", "tcp://127.0.0.1:", 1),
                 )
+
+        effective_init_method = get_argument("init_method", 1)
+        print(
+            "[RCO DISTRIBUTED] init_process_group "
+            f"backend={get_argument('backend', 0)!r} "
+            f"init_method={effective_init_method!r} "
+            f"rank={get_argument('rank', 4)!r} "
+            f"world_size={get_argument('world_size', 3)!r} "
+            f"explicit_store={store is not None}",
+            flush=True,
+        )
         return original_init_process_group(*positional, **kwargs)
 
+    def tcp_store_ipv4(*args, **kwargs):
+        positional = list(args)
+        host = positional[0] if positional else kwargs.get("host_name")
+        if host in {"localhost", "::1"}:
+            host = "127.0.0.1"
+            if positional:
+                positional[0] = host
+                kwargs.pop("host_name", None)
+            else:
+                kwargs["host_name"] = host
+        print(
+            f"[RCO DISTRIBUTED] TCPStore host={host!r} "
+            f"port={positional[1] if len(positional) > 1 else kwargs.get('port')!r}",
+            flush=True,
+        )
+        return original_tcp_store(*positional, **kwargs)
+
     dist.init_process_group = init_process_group
+    dist.TCPStore = tcp_store_ipv4
+    c10d.TCPStore = tcp_store_ipv4
     print(
-        f"[RCO DISTRIBUTED] init_process_group forced to IPv4; "
-        f"MASTER_ADDR={os.environ['MASTER_ADDR']}",
+        f"[RCO DISTRIBUTED] IPv4 enforcement active; "
+        f"MASTER_ADDR={os.environ['MASTER_ADDR']} "
+        f"MASTER_PORT={os.environ.get('MASTER_PORT', '29500')}",
         flush=True,
     )
 
