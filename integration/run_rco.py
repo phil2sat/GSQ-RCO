@@ -167,6 +167,60 @@ def patch_rco_quantizer_source(source: str) -> str:
             )
         source = source.replace(old_tokenizer, new_tokenizer, 1)
 
+    old_prepare = (
+        "    # Take slice (if running on multiple workers)\\n"
+        "    if dist_utils.is_dist_available_and_initialized():\\n"
+        "        num_seq_per_rank = len(calibration_data) // world_size\\n"
+        "        calibration_data = calibration_data[rank * num_seq_per_rank : (rank + 1) * num_seq_per_rank]\\n"
+        "    calibration_data = [([], {\\"input_ids\\": input_ids}) for input_ids in calibration_data]\\n"
+        "    dist.barrier()\\n"
+    )
+    new_prepare = (
+        "    stage_wall = time.perf_counter()\\n"
+        "    stage_cpu = time.process_time()\\n"
+        "    # Take slice (if running on multiple workers)\\n"
+        "    if dist_utils.is_dist_available_and_initialized():\\n"
+        "        num_seq_per_rank = len(calibration_data) // world_size\\n"
+        "        calibration_data = calibration_data[rank * num_seq_per_rank : (rank + 1) * num_seq_per_rank]\\n"
+        "    calibration_data = [([], {\\"input_ids\\": input_ids}) for input_ids in calibration_data]\\n"
+        "    dist.barrier()\\n"
+        "    log_rco_timing(\\"calibration_data_prepare\\", stage_wall, stage_cpu, device=device, details=f\\"sequences={len(calibration_data)}\\")\\n"
+    )
+    if new_prepare not in source:
+        if old_prepare not in source:
+            raise SystemExit(
+                "Unsupported upstream RCO run_quantize.py: could not locate "
+                "the calibration-data preparation anchor."
+            )
+        source = source.replace(old_prepare, new_prepare, 1)
+
+    old_init_start = "    quantizer = Quantizer(\\n"
+    new_init_start = (
+        "    stage_wall = time.perf_counter()\\n"
+        "    stage_cpu = time.process_time()\\n"
+        "    quantizer = Quantizer(\\n"
+    )
+    if new_init_start not in source:
+        if old_init_start not in source:
+            raise SystemExit("Unsupported upstream RCO run_quantize.py: missing quantizer init anchor.")
+        source = source.replace(old_init_start, new_init_start, 1)
+
+    old_init_end = (
+        "        verbose=args.verbose,\\n"
+        "    )\\n"
+        "    # Prepare save dir\\n"
+    )
+    new_init_end = (
+        "        verbose=args.verbose,\\n"
+        "    )\\n"
+        "    log_rco_timing(\\"quantizer_init\\", stage_wall, stage_cpu, device=device)\\n"
+        "    # Prepare save dir\\n"
+    )
+    if new_init_end not in source:
+        if old_init_end not in source:
+            raise SystemExit("Unsupported upstream RCO run_quantize.py: missing quantizer init end anchor.")
+        source = source.replace(old_init_end, new_init_end, 1)
+
     return source
 
 def main() -> int:
