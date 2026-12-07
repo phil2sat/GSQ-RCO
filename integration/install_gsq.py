@@ -229,7 +229,7 @@ class LiveProgress:
             r"(?ms)^class LiveProgress:.*?(?=^def _close_progress_line\(\):)"
         )
         source, replaced = legacy_pattern.subn(
-            live_progress.strip() + "\n\n",
+            lambda _match: live_progress.strip() + "\\n\\n",
             source,
             count=1,
         )
