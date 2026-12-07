@@ -14,7 +14,7 @@ if [[ "$RCO_INPUT_GSQ" != "0" && "$RCO_INPUT_GSQ" != "1" ]]; then
 fi
 
 if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
-  SAVE_DIR="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco-gsq}"
+  SAVE_DIR="${RCO_SAVE_DIR:-}"
   GSQ_RUNTIME="${GSQ_RUNTIME:-/server/models/gemma4-gsq-rco}"
   GSQ_CHECKPOINT_DIR="${GSQ_CHECKPOINT_DIR:-$GSQ_RUNTIME/gsq/$MODEL_NAME/checkpoints}"
   GSQ_LAYER="${RCO_GSQ_LAYER:-0}"
@@ -46,6 +46,8 @@ if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
   fi
   GSQ_RUN_DIR="$(cd "$GSQ_RUN_DIR" && pwd -P)"
   GSQ_RUN_ID="$(basename "$GSQ_RUN_DIR")"
+  SAVE_DIR="${SAVE_DIR:-/server/models/gemma4-gsq-rco/rco-gsq/$GSQ_RUN_ID}"
+  export RCO_SAVE_DIR="$SAVE_DIR"
   GSQ_AUDIT_REPORT="${RCO_GSQ_AUDIT_REPORT:-$GSQ_RUN_DIR/audit/layer-000.json}"
   if [[ ! -f "$GSQ_AUDIT_REPORT" ]]; then
     python "$ROOT/scripts/audit_gsq_layer.py" \
