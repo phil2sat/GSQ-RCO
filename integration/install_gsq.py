@@ -47,6 +47,10 @@ def _replace_function(source: str, function_name: str, next_function: str, repla
 
 def patch_progress_reporter(source: str) -> str:
     """Add a live progress ticker and distinguish active from completed layers."""
+    if "import sys\\n" not in source:
+        source = source.replace("import os\\n", "import os\\nimport sys\\nimport threading\\nimport time\\n", 1)
+    if "_OUTPUT_LOCK = threading.Lock()" not in source:
+        source = source.replace('_SEP = "─" * 60', '_SEP = "─" * 60\\n_OUTPUT_LOCK = threading.Lock()\\n_TTY_PROGRESS_WIDTH = 0', 1)
     if "class LiveProgress:" not in source:
         marker = "\ndef report_layer("
         live_progress = '''
@@ -130,11 +134,14 @@ class LiveProgress:
         rate_text = f"{rate:.2f} {self.unit}/s" if rate is not None else f"-- {self.unit}/s"
         eta_text = _fmt_time(eta)
         if complete:
-            activity = status
+            activity = status if completed >= self.total else "INCOMPLETE"
         else:
             active_item = min(completed + 1, self.total)
+            singular_unit = {"steps": "Step", "batches": "Batch"}.get(
+                self.unit, self.unit.rstrip("s").capitalize()
+            )
             activity = (
-                f"{self.unit[:-1].capitalize()} {active_item} running "
+                f"{singular_unit} {active_item} running "
                 f"{_fmt_time(now - last_update_at)}"
             )
         detail_text = f" | {detail}" if detail else ""
@@ -304,7 +311,6 @@ def patch_gsq_trainer_progress(source: str) -> str:
                     if self.global_rank == 0
                     else None
                 )
-                validation_start = time.monotonic()
                 try:
                     with torch.no_grad():
                         for batch_idx in range(num_batches):
@@ -324,7 +330,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
                             if validation_progress is not None:
                                 validation_progress.update(
                                     batch_idx + 1,
-                                    detail=f"elapsed {_fmt_time_placeholder(time.monotonic() - validation_start)}",
+                                    detail="validation batch complete",
                                 )
                 finally:
                     if validation_progress is not None:
