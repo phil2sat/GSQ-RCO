@@ -794,8 +794,9 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 from quant import dist_utils
                 dist_utils.print_on_main(f"Quantizing {handle_name}")
             qweight_dict, scale_dict, zero_dict, perm = handle.quantize(bitwidth_options)
+            method = "rtn" if isinstance(handle, ZeroTokenRTNHandle) else "fastobq"
             log_rco_timing(
-                f"fastobq:{handle_name}",
+                f"{method}:{handle_name}",
                 quant_wall,
                 quant_cpu,
                 device=self.device,
