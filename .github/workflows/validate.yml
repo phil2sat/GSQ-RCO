@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python sources
-        run: python -m compileall -q integration
+        run: python -m compileall -q integration tests
       - name: Validate shell syntax
         run: |
           bash -n bootstrap.sh

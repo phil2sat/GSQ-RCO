@@ -16,10 +16,15 @@ mkdir -p "$OUTPUT_DIR" "$OFFLOAD_DIR"
 
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
 
-if [[ ! -f "$ROOT/vendor/RCO/rco_search_quant.py" ]]; then
+if [[ ! -f "$ROOT/vendor/RCO/rco_search_quant.py" || ! -f "$ROOT/vendor/RCO/src/quant/quantizer.py" ]]; then
   echo "Missing upstream RCO checkout. Run: bash bootstrap.sh" >&2
   exit 2
 fi
+
+# Keep the vendored Gemma 4 adapter synchronized with this repository.
+python "$ROOT/integration/install_rco.py" \
+  --rco "$ROOT/vendor/RCO" \
+  --adapter "$ROOT/integration/rco_gemma4.py"
 
 exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" search \
   --model "$MODEL" \

@@ -8,10 +8,14 @@ reduce repeated full-block execution while bounding concurrent Hessian memory.
 from __future__ import annotations
 
 import gc
+import hashlib
 import json
 import os
 import re
+import shutil
+import tempfile
 import time
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional
 
@@ -359,6 +363,480 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 return int(line.split()[1]) * 1024
         return 0
 
+
+    @staticmethod
+    def _fsync_directory(directory: Path | str) -> None:
+        """Best-effort directory sync after an atomic rename."""
+        try:
+            descriptor = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    @classmethod
+    def _atomic_torch_save(cls, value, target_path: Path | str) -> None:
+        """Write a PyTorch artifact through a same-filesystem temporary file."""
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                torch.save(value, output)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary_path, target)
+            cls._fsync_directory(target.parent)
+        except BaseException:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    @classmethod
+    def _atomic_save_qparams(cls, save_qparams, layer_save_dir: str, **kwargs) -> None:
+        """Use the upstream qparams writer in a staging directory, then rename."""
+        os.makedirs(layer_save_dir, exist_ok=True)
+        bits = int(kwargs["bits"])
+        with tempfile.TemporaryDirectory(
+            prefix=".rco-qparams-",
+            dir=layer_save_dir,
+        ) as temporary_dir:
+            save_qparams(temporary_dir, **kwargs)
+            staged_path = Path(temporary_dir) / f"{bits}_qparams.pt"
+            if not staged_path.is_file() or staged_path.stat().st_size == 0:
+                raise RuntimeError(f"RCO qparams writer did not produce {staged_path}")
+            target_path = Path(layer_save_dir) / f"{bits}_qparams.pt"
+            try:
+                with staged_path.open("rb") as staged_file:
+                    os.fsync(staged_file.fileno())
+            except OSError:
+                pass
+            os.replace(staged_path, target_path)
+            cls._fsync_directory(layer_save_dir)
+
+    def _build_resume_manifest(
+        self,
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+    ) -> dict:
+        """Describe the model and quantization settings required for safe resume."""
+        model_path = Path(
+            str(getattr(self.model.config, "_name_or_path", ""))
+        ).expanduser().resolve()
+        metadata_hashes = {}
+        for filename in ("config.json", "model.safetensors.index.json"):
+            metadata_path = model_path / filename
+            if metadata_path.is_file():
+                metadata_hashes[filename] = hashlib.sha256(
+                    metadata_path.read_bytes()
+                ).hexdigest()
+
+        shard_metadata = []
+        index_path = model_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            shard_names = sorted(set(index.get("weight_map", {}).values()))
+        else:
+            shard_names = ["model.safetensors"]
+        for shard_name in shard_names:
+            shard_path = model_path / shard_name
+            if shard_path.is_file():
+                shard_stat = shard_path.stat()
+                shard_metadata.append({
+                    "name": shard_name,
+                    "size": shard_stat.st_size,
+                    "mtime_ns": shard_stat.st_mtime_ns,
+                })
+            else:
+                shard_metadata.append({"name": shard_name, "missing": True})
+
+        return {
+            "schema_version": 1,
+            "model_path": str(model_path),
+            "model_metadata_sha256": metadata_hashes,
+            "model_shards": shard_metadata,
+            "block_modules": str(self.block_modules),
+            "quantizable_modules": str(self.quantizable_modules),
+            "bitwidth_options": sorted(int(bits) for bits in bitwidth_options),
+            "calibration_bitwidth": int(calibration_bitwidth),
+            "obq_kwargs": dict(sorted((self.obq_kwargs or {}).items())),
+            "calibration": {
+                "data": os.environ.get("RCO_CALIBRATION_DATA", "c4"),
+                "tokens": int(os.environ.get("RCO_CALIBRATION_TOKENS", "32768")),
+                "sequence_length": int(os.environ.get("RCO_SEQUENCE_LENGTH", "512")),
+                "batch_size": self._calibration_batch_size(),
+            },
+            "experts_only": os.environ.get("RCO_EXPERTS_ONLY", "0") == "1",
+        }
+
+    @classmethod
+    def _atomic_write_json(cls, payload: dict, target_path: Path) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            dir=str(target_path.parent),
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                json.dump(payload, output, indent=2, sort_keys=True)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary_path, target_path)
+            cls._fsync_directory(target_path.parent)
+        except BaseException:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _ensure_resume_manifest(
+        self,
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+    ) -> None:
+        """Reject resume attempts made with a different model or quantization setup."""
+        save_dir = Path(self.save_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = save_dir / "rco-resume.json"
+        current = self._build_resume_manifest(bitwidth_options, calibration_bitwidth)
+
+        if manifest_path.is_file():
+            try:
+                previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise RuntimeError(
+                    f"Cannot read RCO resume manifest {manifest_path}: {error}"
+                ) from error
+            if previous != current:
+                changed = sorted(
+                    key for key in set(previous) | set(current)
+                    if previous.get(key) != current.get(key)
+                )
+                raise RuntimeError(
+                    "RCO resume configuration does not match the existing run. "
+                    f"Changed fields: {', '.join(changed)}. "
+                    "Use the original settings or start a clean output directory."
+                )
+            return
+
+        existing_entries = [
+            entry for entry in save_dir.iterdir()
+            if entry.name != "rco-resume.json"
+        ]
+        if self._rco_resume_enabled and existing_entries:
+            print(
+                "[RCO RESUME] Existing artifacts predate the resume manifest. "
+                "Compatibility will be checked against every candidate and QParams file.",
+                flush=True,
+            )
+        self._atomic_write_json(current, manifest_path)
+
+    def _inspect_expert_artifacts(
+        self,
+        block_id: int,
+        expert_id: int,
+        expert: nn.Module,
+        bitwidth_options: List[int],
+    ) -> tuple[bool, bool, str]:
+        """Validate all candidate tensors and QParams without allocating their storage."""
+        found_any = False
+        expected_group_size = int(
+            (self.obq_kwargs or {}).get("group_size")
+            or expert.gate_proj.weight.shape[1]
+        )
+        expected_metadata = {
+            "sym": bool((self.obq_kwargs or {}).get("sym", False)),
+            "perchannel": bool((self.obq_kwargs or {}).get("perchannel", False)),
+            "act_order": bool((self.obq_kwargs or {}).get("act_order", False)),
+        }
+
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            layer = getattr(expert, projection)
+            expected_shape = tuple(int(value) for value in layer.weight.shape)
+            expected_dtype = str(layer.weight.dtype).replace("torch.", "")
+            layer_dir = (
+                Path(self.save_dir)
+                / f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
+            )
+            if layer_dir.is_dir():
+                found_any = found_any or any(layer_dir.glob(".*.tmp"))
+                found_any = found_any or any(layer_dir.glob(".rco-qparams-*"))
+
+            for bits in bitwidth_options:
+                candidate_path = layer_dir / f"{int(bits)}.pth"
+                qparams_path = layer_dir / f"{int(bits)}_qparams.pt"
+                found_any = found_any or candidate_path.exists() or qparams_path.exists()
+
+                if (
+                    not candidate_path.is_file()
+                    or not qparams_path.is_file()
+                    or candidate_path.stat().st_size == 0
+                    or qparams_path.stat().st_size == 0
+                ):
+                    return False, found_any, (
+                        f"missing or empty {int(bits)}-bit candidate/QParams for {projection}"
+                    )
+
+                try:
+                    candidate = torch.load(
+                        str(candidate_path),
+                        map_location="meta",
+                        weights_only=True,
+                    )
+                    if not isinstance(candidate, torch.Tensor):
+                        return False, found_any, f"{candidate_path} is not a tensor"
+                    if tuple(candidate.shape) != expected_shape or candidate.dtype != layer.weight.dtype:
+                        return False, found_any, (
+                            f"{candidate_path} has shape/dtype "
+                            f"{tuple(candidate.shape)}/{candidate.dtype}, expected "
+                            f"{expected_shape}/{layer.weight.dtype}"
+                        )
+
+                    bundle = torch.load(
+                        str(qparams_path),
+                        map_location="meta",
+                        weights_only=True,
+                    )
+                    if not isinstance(bundle, dict):
+                        return False, found_any, f"{qparams_path} is not a QParams dictionary"
+                    if int(bundle.get("schema", -1)) != 1:
+                        return False, found_any, f"{qparams_path} has an unsupported schema"
+                    if int(bundle.get("bits", -1)) != int(bits):
+                        return False, found_any, f"{qparams_path} contains the wrong bitwidth"
+                    if tuple(bundle.get("shape", ())) != expected_shape:
+                        return False, found_any, f"{qparams_path} has the wrong original shape"
+                    if bundle.get("dtype") != expected_dtype:
+                        return False, found_any, f"{qparams_path} has the wrong original dtype"
+                    if int(bundle.get("group_size", -1)) != expected_group_size:
+                        return False, found_any, f"{qparams_path} has the wrong group size"
+                    for key, expected_value in expected_metadata.items():
+                        if bool(bundle.get(key)) != expected_value:
+                            return False, found_any, f"{qparams_path} has incompatible {key}"
+
+                    qweight = bundle.get("qweight")
+                    scales = bundle.get("scales")
+                    zeros = bundle.get("zeros")
+                    if (
+                        not isinstance(qweight, torch.Tensor)
+                        or tuple(qweight.shape) != expected_shape
+                        or not isinstance(scales, torch.Tensor)
+                        or not isinstance(zeros, torch.Tensor)
+                        or tuple(scales.shape) != tuple(zeros.shape)
+                        or scales.ndim != 2
+                        or scales.shape[0] != expected_shape[0]
+                    ):
+                        return False, found_any, f"{qparams_path} contains invalid tensor shapes"
+
+                    permutation = bundle.get("perm")
+                    if permutation is not None and (
+                        not isinstance(permutation, torch.Tensor)
+                        or tuple(permutation.shape) != (expected_shape[1],)
+                    ):
+                        return False, found_any, f"{qparams_path} contains an invalid permutation"
+                    if expected_metadata["act_order"] != (permutation is not None):
+                        return False, found_any, f"{qparams_path} has inconsistent activation ordering"
+                except Exception as error:
+                    return False, found_any, (
+                        f"cannot validate {candidate_path} or {qparams_path}: "
+                        f"{type(error).__name__}: {error}"
+                    )
+
+        return True, found_any, "all candidate and QParams files are valid"
+
+    def _cleanup_incomplete_expert_artifacts(
+        self,
+        block_id: int,
+        expert_id: int,
+        bitwidth_options: List[int],
+    ) -> None:
+        """Remove only this expert's incomplete candidate and QParams files."""
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            layer_dir = (
+                Path(self.save_dir)
+                / f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
+            )
+            if not layer_dir.is_dir():
+                continue
+            for bits in bitwidth_options:
+                for filename in (f"{int(bits)}.pth", f"{int(bits)}_qparams.pt"):
+                    (layer_dir / filename).unlink(missing_ok=True)
+            for temporary_path in layer_dir.glob(".*.tmp"):
+                temporary_path.unlink(missing_ok=True)
+            for staging_path in layer_dir.glob(".rco-qparams-*"):
+                if staging_path.is_dir():
+                    shutil.rmtree(staging_path, ignore_errors=True)
+                else:
+                    staging_path.unlink(missing_ok=True)
+
+    def _cleanup_expert_temporary_files(
+        self,
+        block_id: int,
+        expert_id: int,
+    ) -> None:
+        """Remove abandoned staging files without touching completed artifacts."""
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            layer_dir = (
+                Path(self.save_dir)
+                / f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
+            )
+            if not layer_dir.is_dir():
+                continue
+            for temporary_path in layer_dir.glob(".*.tmp"):
+                temporary_path.unlink(missing_ok=True)
+            for staging_path in layer_dir.glob(".rco-qparams-*"):
+                if staging_path.is_dir():
+                    shutil.rmtree(staging_path, ignore_errors=True)
+                else:
+                    staging_path.unlink(missing_ok=True)
+
+    def _restore_completed_expert(
+        self,
+        expert: nn.Module,
+        block_id: int,
+        expert_id: int,
+        calibration_bitwidth: int,
+        device: torch.device,
+    ) -> None:
+        """Restore the selected fake-quant projections so calibration replay is exact."""
+        from quant.quant_utils import QLinear
+
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            layer_dir = (
+                Path(self.save_dir)
+                / f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
+            )
+            qparams_path = layer_dir / f"{int(calibration_bitwidth)}_qparams.pt"
+            bundle = torch.load(
+                str(qparams_path),
+                map_location="cpu",
+                weights_only=True,
+            )
+            original_layer = getattr(expert, projection)
+            qweight = bundle["qweight"].to(device=device, non_blocking=False)
+            scales = bundle["scales"].to(device=device, non_blocking=False)
+            zeros = bundle["zeros"].to(device=device, non_blocking=False)
+            permutation = bundle["perm"]
+            if permutation is not None:
+                permutation = permutation.to(device=device, non_blocking=False)
+            qlayer = QLinear(
+                qweight,
+                scales,
+                zeros,
+                bias=original_layer.bias,
+                perm=permutation,
+                bits=8 if int(calibration_bitwidth) > 4 else 4,
+            )
+            setattr(expert, projection, qlayer)
+            del bundle, qweight, scales, zeros, permutation, qlayer
+
+    def _prepare_resumed_experts(
+        self,
+        block: nn.Module,
+        block_id: int,
+        bitwidth_options: List[int],
+        calibration_bitwidth: int,
+        device: torch.device,
+    ) -> set[int]:
+        """Restore complete experts and discard partial output for incomplete experts."""
+        completed = set()
+        for expert_id, expert in enumerate(block.experts):
+            is_complete, found_any, reason = self._inspect_expert_artifacts(
+                block_id,
+                expert_id,
+                expert,
+                bitwidth_options,
+            )
+            if is_complete:
+                self._restore_completed_expert(
+                    expert,
+                    block_id,
+                    expert_id,
+                    calibration_bitwidth,
+                    device,
+                )
+                completed.add(expert_id)
+                self._cleanup_expert_temporary_files(block_id, expert_id)
+                print(
+                    f"[RCO RESUME] layer={block_id} expert={expert_id}: "
+                    "complete artifacts restored; FastOBQ skipped.",
+                    flush=True,
+                )
+            elif found_any:
+                print(
+                    f"[RCO RESUME] layer={block_id} expert={expert_id}: "
+                    f"incomplete artifacts ({reason}); recalculating this expert.",
+                    flush=True,
+                )
+                self._cleanup_incomplete_expert_artifacts(
+                    block_id,
+                    expert_id,
+                    bitwidth_options,
+                )
+        if completed:
+            print(
+                f"[RCO RESUME] layer={block_id}: restored {len(completed)}/"
+                f"{len(block.experts)} experts.",
+                flush=True,
+            )
+        return completed
+
+    def _append_resumed_rtn_fallbacks(
+        self,
+        block_id: int,
+        expert_id: int,
+        bitwidth_options: List[int],
+    ) -> None:
+        """Preserve zero-token RTN reporting when an expert is restored from disk."""
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            layer_name = (
+                f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
+            )
+            qparams_path = (
+                Path(self.save_dir)
+                / layer_name
+                / f"{int(self._calibration_bitwidth)}_qparams.pt"
+            )
+            bundle = torch.load(
+                str(qparams_path),
+                map_location="meta",
+                weights_only=True,
+            )
+            self._rtn_fallback_records.append({
+                "module_name": layer_name,
+                "decoder_layer": int(block_id),
+                "expert_id": int(expert_id),
+                "projection": projection,
+                "method": "RTN",
+                "calibration_tokens": 0,
+                "calibration_samples": 0,
+                "weight_shape": [int(value) for value in bundle["shape"]],
+                "weight_dtype": str(bundle["dtype"]),
+                "group_size": int(bundle["group_size"]),
+                "bitwidths": [int(bits) for bits in bitwidth_options],
+                "candidate_files": [
+                    os.path.join(self.save_dir, layer_name, f"{int(bits)}.pth")
+                    for bits in bitwidth_options
+                ],
+                "qparams_files": [
+                    os.path.join(self.save_dir, layer_name, f"{int(bits)}_qparams.pt")
+                    for bits in bitwidth_options
+                ],
+            })
+            del bundle
+
     def _capture_expert_activations(
         self,
         block: nn.Module,
@@ -366,11 +844,15 @@ class Gemma4Quantizer(UpstreamQuantizer):
         input_args: list,
         metadata: list,
         shared_states: list,
+        skip_expert_ids: Optional[set[int]] = None,
     ) -> dict:
         """Run the block once and retain routed expert inputs in bounded host RAM."""
         expert_count = block.experts.num_experts
+        skip_expert_ids = set(skip_expert_ids or ())
         gate_inputs = [[] for _ in range(expert_count)]
         down_inputs = [[] for _ in range(expert_count)]
+        resumed_gate_counts = [0 for _ in range(expert_count)]
+        resumed_down_counts = [0 for _ in range(expert_count)]
         hooks = []
         captured_bytes = 0
         next_memory_check = 256 * 1024**2
@@ -412,7 +894,29 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 return None
             return capture_input
 
+        def make_count_hook(counts: list, expert_id: int, projection: str):
+            def capture_count(_module, inputs):
+                if not inputs or not isinstance(inputs[0], torch.Tensor):
+                    raise RuntimeError(
+                        f"Invalid activation input for resumed expert {expert_id} {projection}."
+                    )
+                counts[expert_id] += int(inputs[0].shape[0])
+                return None
+            return capture_count
+
         for expert_id, expert in enumerate(block.experts):
+            if expert_id in skip_expert_ids:
+                hooks.append(
+                    expert.gate_proj.register_forward_pre_hook(
+                        make_count_hook(resumed_gate_counts, expert_id, "gate_proj")
+                    )
+                )
+                hooks.append(
+                    expert.down_proj.register_forward_pre_hook(
+                        make_count_hook(resumed_down_counts, expert_id, "down_proj")
+                    )
+                )
+                continue
             hooks.append(
                 expert.gate_proj.register_forward_pre_hook(
                     make_capture_hook(gate_inputs[expert_id], expert_id, "gate_proj")
@@ -439,8 +943,18 @@ class Gemma4Quantizer(UpstreamQuantizer):
             for hook in hooks:
                 hook.remove()
 
-        gate_token_counts = [sum(int(batch.shape[0]) for batch in batches) for batches in gate_inputs]
-        down_token_counts = [sum(int(batch.shape[0]) for batch in batches) for batches in down_inputs]
+        gate_token_counts = [
+            resumed_gate_counts[expert_id]
+            if expert_id in skip_expert_ids
+            else sum(int(batch.shape[0]) for batch in batches)
+            for expert_id, batches in enumerate(gate_inputs)
+        ]
+        down_token_counts = [
+            resumed_down_counts[expert_id]
+            if expert_id in skip_expert_ids
+            else sum(int(batch.shape[0]) for batch in batches)
+            for expert_id, batches in enumerate(down_inputs)
+        ]
         if gate_token_counts != down_token_counts:
             raise RuntimeError(
                 "Gemma 4 expert gate/down routing token counts differ during calibration."
@@ -456,13 +970,14 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 f"block_passes=1 sequences={len(input_args)} "
                 f"batch_size={self._calibration_batch_size()} "
                 f"active_experts={active_experts}/{expert_count} "
+                f"resumed_experts={len(skip_expert_ids)} "
                 f"captured_gib={captured_bytes / (1024**3):.2f}"
             ),
         )
         print(
             f"[RCO] Layer {block_id}: one calibration pass captured "
             f"{captured_bytes / (1024**3):.2f} GiB for {active_experts}/{expert_count} "
-            f"routed experts.",
+            f"routed experts; {len(skip_expert_ids)} already-complete experts were count-only.",
             flush=True,
         )
         return {
@@ -470,6 +985,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
             "down_inputs": down_inputs,
             "gate_token_counts": gate_token_counts,
             "captured_bytes": captured_bytes,
+            "resumed_experts": sorted(skip_expert_ids),
         }
 
     def _quantize_gate_up_pair(
@@ -532,11 +1048,12 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     perm=perm,
                     bits=8 if bits > 4 else 4,
                 )
-                torch.save(
+                self._atomic_torch_save(
                     qlayer.get_weight().cpu(),
                     os.path.join(layer_save_dir, f"{int(bits)}.pth"),
                 )
-                save_qparams(
+                self._atomic_save_qparams(
+                    save_qparams,
                     layer_save_dir,
                     bits=int(bits),
                     qweight=qweight,
@@ -567,6 +1084,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
         activation_cache: dict,
         bitwidth_options: List[int],
         calibration_bitwidth: int,
+        skip_expert_ids: Optional[set[int]] = None,
     ) -> None:
         """Build one expert's Hessians at a time from the single-pass CPU cache."""
         device = self.device or next(block.parameters()).device
@@ -574,11 +1092,33 @@ class Gemma4Quantizer(UpstreamQuantizer):
         down_inputs = activation_cache["down_inputs"]
         gate_token_counts = activation_cache["gate_token_counts"]
         expert_count = block.experts.num_experts
+        skip_expert_ids = set(skip_expert_ids or ())
 
         for expert_id, expert in enumerate(block.experts):
             expert_wall = time.perf_counter()
             expert_cpu = time.process_time()
             expert_prefix = f"{self.block_modules}.{block_id}.experts.{expert_id}."
+            if expert_id in skip_expert_ids:
+                if gate_token_counts[expert_id] == 0:
+                    self._append_resumed_rtn_fallbacks(
+                        block_id,
+                        expert_id,
+                        bitwidth_options,
+                    )
+                log_rco_timing(
+                    f"expert_resume:layer{block_id}:expert{expert_id}",
+                    expert_wall,
+                    expert_cpu,
+                    device=device,
+                    details=f"routed_tokens={gate_token_counts[expert_id]}",
+                )
+                if self.verbose:
+                    from quant import dist_utils
+                    dist_utils.print_on_main(
+                        f"  Restored expert {expert_id + 1}/{expert_count}; quantization skipped."
+                    )
+                continue
+
             if gate_token_counts[expert_id] == 0:
                 handles = {
                     f"{expert_prefix}gate_proj": self._create_handle(
@@ -816,11 +1356,12 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     bits=8 if bits > 4 else 4,
                 )
                 dequantized_weight = qlayer.get_weight()
-                torch.save(
+                self._atomic_torch_save(
                     dequantized_weight.cpu(),
                     os.path.join(layer_save_dir, f"{int(bits)}.pth"),
                 )
-                save_qparams(
+                self._atomic_save_qparams(
+                    save_qparams,
                     layer_save_dir,
                     bits=int(bits),
                     qweight=qweight_dict[bits],
@@ -1009,6 +1550,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
 
     @torch.no_grad()
     def quantize(self, bitwidth_options: List[int], calibration_bitwidth: int):
+        resume_value = os.environ.get("RCO_RESUME", "0")
+        if resume_value not in {"0", "1"}:
+            raise ValueError(f"RCO_RESUME must be 0 or 1, got {resume_value!r}.")
+        self._rco_resume_enabled = resume_value == "1"
+
         quantize_wall = time.perf_counter()
         quantize_cpu = time.process_time()
         device = self.device or next(self.model.parameters()).device
@@ -1033,6 +1579,13 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
         self._rtn_max_layers = max_layers
         self._rtn_replay_records = []
+        self._ensure_resume_manifest(bitwidth_options, calibration_bitwidth)
+        if self._rco_resume_enabled:
+            print(
+                "[RCO RESUME] Enabled: complete experts will be restored and skipped; "
+                "partial expert artifacts will be rebuilt.",
+                flush=True,
+            )
         if max_layers is not None:
             print(
                 f"[RCO] Limiting quantization to the first {max_layers} decoder layer(s).",
@@ -1204,12 +1757,22 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
 
             if isinstance(getattr(block, "experts", None), Gemma4UnfusedExperts):
+                resumed_experts = set()
+                if self._rco_resume_enabled:
+                    resumed_experts = self._prepare_resumed_experts(
+                        block,
+                        block_id,
+                        bitwidth_options,
+                        calibration_bitwidth,
+                        device,
+                    )
                 activation_cache = self._capture_expert_activations(
                     block,
                     block_id,
                     input_args,
                     metadata,
                     shared_states,
+                    skip_expert_ids=resumed_experts,
                 )
                 self._quantize_cached_experts(
                     block,
@@ -1217,6 +1780,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     activation_cache,
                     bitwidth_options,
                     calibration_bitwidth,
+                    skip_expert_ids=resumed_experts,
                 )
 
             # Replay the quantized block in calibration microbatches. This keeps

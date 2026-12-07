@@ -11,6 +11,24 @@ LAUNCH_PATTERN = re.compile(r"\btorchrun\b|python\s+-m\s+torch\.distributed\.run
 
 
 class RcoLauncherNetworkTests(unittest.TestCase):
+    def test_resume_mode_preserves_existing_artifacts(self) -> None:
+        source = (ROOT / "scripts" / "run_rco_quantize.sh").read_text(encoding="utf-8")
+        self.assertIn('RCO_RESUME="${RCO_RESUME:-0}"', source)
+        self.assertIn('export RCO_RESUME', source)
+        self.assertIn('if [[ "${FORCE:-0}" == "1" && "$RCO_RESUME" == "1" ]]; then', source)
+        self.assertIn('Set RCO_RESUME=1 to continue or FORCE=1 to rebuild it.', source)
+        self.assertIn('--calibration_data "$RCO_CALIBRATION_DATA"', source)
+
+    def test_rco_launchers_refresh_the_vendored_adapter(self) -> None:
+        for relative_path in (
+            "scripts/run_rco_quantize.sh",
+            "scripts/run_rco_search.sh",
+        ):
+            with self.subTest(path=relative_path):
+                source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn('integration/install_rco.py', source)
+                self.assertIn('--adapter "$ROOT/integration/rco_gemma4.py"', source)
+
     def test_every_distributed_launcher_is_ipv4_loopback_only(self) -> None:
         launchers = []
         for directory in (ROOT / "scripts", ROOT / "integration"):

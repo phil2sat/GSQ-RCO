@@ -12,6 +12,17 @@ export HF_HOME="${HF_HOME:-/daten/huggingface}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 export RCO_EXPERTS_ONLY=1
+export RCO_CALIBRATION_DATA="${RCO_CALIBRATION_DATA:-c4}"
+RCO_RESUME="${RCO_RESUME:-0}"
+if [[ "$RCO_RESUME" != "0" && "$RCO_RESUME" != "1" ]]; then
+  echo "RCO_RESUME must be 0 or 1, got: $RCO_RESUME" >&2
+  exit 2
+fi
+export RCO_RESUME
+if [[ "${FORCE:-0}" == "1" && "$RCO_RESUME" == "1" ]]; then
+  echo "FORCE=1 and RCO_RESUME=1 are mutually exclusive; FORCE would delete the resume data." >&2
+  exit 2
+fi
 
 # Pin the single-node distributed runtime to IPv4 loopback.
 RCO_MASTER_PORT="${RCO_MASTER_PORT:-29500}"
@@ -33,17 +44,28 @@ python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
 
 if [[ "${FORCE:-0}" == "1" ]]; then
   rm -rf "$LAYER_DIR"
+elif [[ "$RCO_RESUME" == "1" ]]; then
+  if [[ -d "$LAYER_DIR" ]] && find "$LAYER_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+    echo "[RCO RESUME] Existing quantization database will be inspected: $LAYER_DIR"
+  else
+    echo "[RCO RESUME] No previous artifacts found; starting a new quantization run."
+  fi
 elif [[ -d "$LAYER_DIR" ]] && find "$LAYER_DIR" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
   echo "RCO quantization database already exists: $LAYER_DIR" >&2
-  echo "Set FORCE=1 to rebuild it." >&2
+  echo "Set RCO_RESUME=1 to continue or FORCE=1 to rebuild it." >&2
   exit 2
 fi
 mkdir -p "$LAYER_DIR"
 
-if [[ ! -f "$ROOT/vendor/RCO/src/quant/gemma4_support.py" ]]; then
-  echo "Missing RCO adapter. Run: bash bootstrap.sh" >&2
+if [[ ! -f "$ROOT/vendor/RCO/src/quant/quantizer.py" ]]; then
+  echo "Missing upstream RCO checkout. Run: bash bootstrap.sh" >&2
   exit 2
 fi
+
+# Refresh the vendored adapter so a git pull activates the current integration code.
+python "$ROOT/integration/install_rco.py" \
+  --rco "$ROOT/vendor/RCO" \
+  --adapter "$ROOT/integration/rco_gemma4.py"
 
 exec python -m torch.distributed.run \
   --rdzv-backend=static \
@@ -59,7 +81,7 @@ exec python -m torch.distributed.run \
   --pre_block_modules model.language_model.embed_tokens \
   --block_modules model.language_model.layers \
   --post_block_modules model.language_model.norm lm_head \
-  --calibration_data c4 \
+  --calibration_data "$RCO_CALIBRATION_DATA" \
   --calibration_tokens "${RCO_CALIBRATION_TOKENS:-32768}" \
   --calibration_sequence_length "${RCO_SEQUENCE_LENGTH:-512}" \
   --bitwidth_options 3 4 5 8 \
