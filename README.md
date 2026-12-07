@@ -380,6 +380,29 @@ bash scripts/run_gguf_export.sh
 
 Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO database, HF output checkpoint, and generated GGUF files. Use it only when a complete rebuild is intended. Set `LLAMA_CPP_ROOT` only if llama.cpp is not at `/models/llama.cpp`.
 
+## RCO zero-token RTN fallback
+
+Gemma 4 routes only a subset of tokens to each MoE expert. A projection can therefore receive no calibration activations even when the calibration dataset is non-empty. RCO FastOBQ requires a Hessian and cannot quantize such a projection. The Gemma 4 adapter now handles this case explicitly:
+
+- A projection with collected activations continues through the unchanged FastOBQ path.
+- A projection is eligible for RTN only when its FastOBQ Hessian is absent and its sample counter is exactly zero. Inconsistent states fail closed.
+- Eligible projections use per-output-channel parameter fitting on the original FP32 weight matrix, independently for each configured input-column group. The implementation uses the same RCO quantizer grids, bitwidths, symmetric/asymmetric setting, and group size as FastOBQ.
+- RTN does not use a Hessian, activation ordering, or activation-dependent error compensation. Activation ordering is rejected for zero-token handles rather than guessed.
+- Both methods write the same `<bits>.pth` fake-quant candidate and `<bits>_qparams.pt` sidecar formats. Existing RCO search and checkpoint-building stages therefore retain their input contract.
+
+After a successful quantization run, the adapter writes `rtn-fallback-report.json` in the active RCO database directory (by default, `<RCO_SAVE_DIR>/<model>/4bit/rtn-fallback-report.json`). The report includes the run status and timestamps, elapsed time, configured bitwidths, calibration bitwidth, the number of fallback modules and experts, and per-module layer/expert/projection identifiers, weight dimensions, group size, and candidate/qparams paths. A run with no zero-token modules still writes a report with zero fallback counts. Set `RCO_RTN_REPORT_PATH` to override the report path.
+
+The report is finalized only after the full quantization stage completes successfully. The RTN result is a weight-only round-to-nearest fallback, not an activation-calibrated FastOBQ result; downstream sensitivity search remains responsible for evaluating the candidates.
+
+Run the isolated GPU-backed regression tests with:
+
+```bash
+source scripts/runtime.sh
+python -m unittest discover -s tests -p 'test_rco_rtn.py' -v
+```
+
+The RTN test uses a temporary directory and a synthetic single-expert projection. It verifies all four candidate bitwidths, qparams round-trip reconstruction, and report contents without modifying the production RCO database.
+
 ## Important implementation boundary
 
 GSQ and RCO are separate upstream algorithms with different checkpoint and calibration formats. This repository provides separate executable pipelines; it does not pretend that an RCO FastOBQ database is a GSQ checkpoint or silently convert one algorithm's quantization parameters into the other's.
