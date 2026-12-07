@@ -6,8 +6,10 @@ source "$ROOT/scripts/runtime.sh"
 
 gsq_rco_log_stage "${BASH_SOURCE[0]}"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
+MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL")}"
+MODEL_FOR_SEARCH="${RCO_INPUT_MODEL:-$MODEL}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
-LAYER_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"
+LAYER_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/4bit"
 OUTPUT_DIR="${RCO_SEARCH_DIR:-/server/models/gemma4-gsq-rco/rco-search}"
 OFFLOAD_DIR="${RCO_SEARCH_OFFLOAD_DIR:-/models/gemma4-gsq-rco/rco-search-offload}"
 
@@ -24,7 +26,7 @@ export NCCL_SOCKET_IFNAME="=lo"
 export NCCL_SOCKET_FAMILY="AF_INET"
 mkdir -p "$OUTPUT_DIR" "$OFFLOAD_DIR"
 
-python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+python "$ROOT/integration/preflight.py" --model "$MODEL_FOR_SEARCH" --mode rco
 
 if [[ ! -f "$ROOT/vendor/RCO/rco_search_quant.py" || ! -f "$ROOT/vendor/RCO/src/quant/quantizer.py" ]]; then
   echo "Missing upstream RCO checkout. Run: bash bootstrap.sh" >&2
@@ -37,7 +39,7 @@ python "$ROOT/integration/install_rco.py" \
   --adapter "$ROOT/integration/rco_gemma4.py"
 
 exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" search \
-  --model "$MODEL" \
+  --model "$MODEL_FOR_SEARCH" \
   --layer-dir "$LAYER_DIR" \
   --bitwidths 3,4,5,8 \
   --target-avg-bits "${RCO_TARGET_AVG_BITS:-4.5}" \

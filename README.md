@@ -77,7 +77,7 @@ The runner prints the selected address, port, and interfaces before preflight. N
 | llama.cpp checkout | `/models/llama.cpp` |
 | Hugging Face dataset/model cache | `/models/huggingface` |
 
-The RCO runners default their persistent candidate database, fake-quant HF checkpoint, and GGUF conversion work to `/server/models`. The GSQ activation cache and RCO search disk-offload directory default to local `/models` storage. Hugging Face cache paths are managed globally by the host environment; these project launchers inherit `HF_HOME`, `HF_DATASETS_CACHE`, and `TRANSFORMERS_CACHE` without setting or overriding them. The precomputed importance matrix and the original model and llama.cpp checkout remain at their existing `/models` paths.
+The RCO runners default their persistent candidate database, fake-quant HF checkpoint, and GGUF conversion work to `/server/models`. The GSQ activation cache and RCO search disk-offload directory default to local `/models` storage. The precomputed importance matrix and the original model and llama.cpp checkout remain at their existing `/models` paths.
 
 A precomputed importance matrix is already available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf`. It comes from the [mradermacher i1-GGUF repository](https://huggingface.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF), whose model card lists a dedicated 0.2 GB `imatrix` GGUF artifact for creating custom quants and identifies the matching SOMPOA-heresy fine-tune in its model lineage. The operator has confirmed that this is the intended model-specific matrix. `scripts/run_gguf_export.sh` automatically selects this file when it exists and `IMATRIX_FILE` has not been explicitly set. When selected, the runner skips both C4 prompt export and `llama-imatrix` generation; set `IMATRIX_FILE` to another existing matrix to override it. If the default file is absent, the runner falls back to generating a fresh matrix from C4.
 
@@ -178,7 +178,7 @@ For every remote task:
 
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
-- The RCO runner defaults place candidate data, the fake-quant HF checkpoint, GGUF conversion work, and the final GGUF under `/server/models/gemma4-gsq-rco`. GSQ activation cache and RCO search disk-offload default to local `/models` storage. Hugging Face cache variables are inherited from the host's global environment without project-level overrides.
+- The RCO runner defaults place candidate data, the fake-quant HF checkpoint, GGUF conversion work, and the final GGUF under `/server/models/gemma4-gsq-rco`. GSQ activation cache and RCO search disk-offload default to local `/models` storage.
 - On 2026-12-07, the RCO quantizer was changed to instantiate the model on the meta device and load only the embedding and active decoder block from indexed Safetensors shards. It no longer calls `from_pretrained()` to materialize the complete checkpoint in host RAM.
 - MoE calibration now captures routed expert activations in bounded host RAM during one calibration sweep per decoder block. It quantizes one expert at a time, shares the gate/up input Hessian, and combines gate/up weights into one FastOBQ pass.
 - The streamed implementation has not yet been hardware-qualified. The 2026-12-07 retry ran the previous source commit `c5d549b9d628f87e507a3f8ebe3eae8e452e918e`, not the current streamed code. It was still loading the full checkpoint when it stopped; see the run record below. The next layer-0 run must measure checkpoint load, calibration, Hessians, FastOBQ, artifact writes, replay, total wall-clock, RAM/swap, and GPU memory before a new ETA is accepted.
@@ -435,151 +435,92 @@ bash scripts/preflight.sh
 
 The preflight checks the local model configuration, the fused expert/router tensors in the safetensors index, the required Python packages, ROCm visibility, and an FP32 linear operation. All pipeline commands source `scripts/runtime.sh`, which activates the isolated TheRock Axolotl overlay and rejects system ROCm/Python paths.
 
-## Run both upstream pipelines
+## Complete GSQ/RCO model pipeline
 
-To execute GSQ first and then the independent RCO-to-GGUF pipeline:
-
-```bash
-bash scripts/run_all.sh
-```
-
-This runs both algorithms as separate outputs. RCO does not consume or relabel the GSQ checkpoint as an RCO database.
-
-## GSQ run
+Run the complete quantization from the repository root:
 
 ```bash
-bash scripts/run_gsq.sh
+./run.sh
 ```
 
-The GSQ adapter keeps the upstream GPTQ initialization and Gumbel-Softmax trainer. It handles Gemma 4 A4B's nested checkpoint names, fused expert tensors, routed expert calibration, and layer-local expert streaming.
+The pipeline produces **one model and one final GGUF**. The stages are connected through the actual model weights:
 
-The current GSQ adapter deliberately rejects non-zero `hidden_size_per_layer_input` (PLE). The RCO adapter has PLE-aware replay. The GSQ run uses the official GSQ dataset loader and `data.dataset_name: c4`; no custom text-file calibration format is used.
+1. **GSQ** quantizes every decoder layer and writes its packed per-layer checkpoint.
+2. **GSQ source audit** verifies every layer and writes the reports used by the bridge. This is read-only.
+3. **GSQ-to-RCO bridge** dequantizes the complete GSQ checkpoint into one indexed, layer-complete RCO input checkpoint. It preserves the GSQ result for dense and non-expert tensors and supplies the GSQ-derived expert weights to RCO.
+4. **RCO FastOBQ** builds 3/4/5/8-bit candidates and QParams from that GSQ-derived checkpoint. It does not start from the original model.
+5. **RCO Search** selects the bitwidth assignment against the same GSQ-derived checkpoint.
+6. **RCO Build** materializes the selected RCO expert weights into that same model lineage.
+7. **GGUF export** converts the materialized model and writes one size-targeted GGUF.
+8. **Final audit** verifies the complete GSQ and RCO artifacts and records the per-layer quality comparisons. It does not quantize or modify model weights.
 
-Optional layer-limited smoke run:
+The original model path is retained as the comparison reference. Quantization, search, checkpoint materialization, and export all use the same GSQ-derived model lineage.
+
+### Run switches
 
 ```bash
-GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
+./run.sh --resume
+./run.sh --reuse-gsq --gsq-run-id <run_id>
+./run.sh --force
+./run.sh --no-audit
+./run.sh --audit-only
+GSQ_DTYPE=bf16 ./run.sh
+./run.sh --target-size 13750MiB
 ```
 
-GSQ checkpoints use the shared project storage root:
+- `--resume` resumes GSQ and RCO from their existing run state.
+- `--reuse-gsq` skips GSQ and continues from a completed GSQ run. Use `--gsq-run-id` to select it explicitly.
+- `--force` starts RCO FastOBQ fresh and replaces the RCO checkpoint and final GGUF.
+- `--no-audit` skips the final combined audit. The read-only GSQ source audit before the bridge remains required.
+- `--audit-only` runs only the separate audit script. Its default mode is `GSQ_RCO`.
+- `GSQ_DTYPE` selects the GSQ runtime precision; `bf16` is the default in `run.sh`.
 
-```text
-/server/models/gemma4-gsq-rco/gsq/<model>/checkpoints/<run_id>/
-```
-
-Resume an interrupted run at the next incomplete decoder layer:
+For a standalone read-only audit:
 
 ```bash
-GSQ_RESUME=1 bash scripts/run_gsq.sh
-GSQ_RESUME=1 GSQ_RUN_ID=<run_id> bash scripts/run_gsq.sh
+MODE=GSQ_RCO ./audit.sh
+MODE=GSQ ./audit.sh
+MODE=RCO ./audit.sh
 ```
 
-The launcher maps these variables to the upstream `--resume` option. Resume is layer-granular: completed layers are replayed to reconstruct activations, while an interrupted layer is trained again. `GSQ_MAX_LAYERS=1` can be combined with resume. The default GSQ storage root is now `/server/models/gemma4-gsq-rco`; to resume an older run stored elsewhere, set `GSQ_CHECKPOINT_DIR` to its existing checkpoint root. Checkpoints are not moved or deleted by the launcher.
+`MODE` is an audit-only setting. The GSQ and RCO quantization launchers do not run audits.
 
-## GSQ run modes
+### Progress and ETA
 
-GSQ and the optional GSQ-to-RCO experiment use one entry point: `scripts/run_gsq.sh`. The execution mode is controlled only through environment variables, following the same pattern as the RCO runners.
+GSQ reports layer and optimizer-step progress. The GSQ-to-RCO bridge reports completed layers, elapsed time, and remaining time. RCO reports expert quantization progress and its measured ETA; the upstream search reports optimization-step ETA. The audit reports layer progress and an ETA based on completed layers. The top-level runner prints each stage start, completion, and elapsed time.
 
-Run the normal full GSQ job:
+A reliable first-run total ETA cannot be calculated before the target hardware has produced representative timings. The stage-level and layer-level estimates use live measured progress instead of a fixed runtime guess.
 
-```bash
-bash scripts/run_gsq.sh
-```
+### Output locations
 
-Run the requested layer-0 experiment, including the GSQ audit, GSQ-seeded RCO FastOBQ, RCO audit, and quality comparison:
-
-```bash
-GSQ_MAX_LAYERS=1 GSQ_RCO=1 bash scripts/run_gsq.sh
-```
-
-`GSQ_RCO=1` automatically enables the GSQ audit, limits both algorithms to decoder layer 0, builds the RCO input from the audited GSQ checkpoint, and writes the final comparison to `gsq-rco-quality.json`. No second GSQ/RCO orchestration script or manual audit command is required.
-
-The same entry point supports an audit-only GSQ run:
-
-```bash
-GSQ_AUDIT=1 bash scripts/run_gsq.sh
-```
-
-Resume an interrupted layer-0 GSQ-to-RCO experiment with the same GSQ run ID and RCO database:
-
-```bash
-GSQ_MAX_LAYERS=1 GSQ_RCO=1 GSQ_RESUME=1 GSQ_RUN_ID=<run_id> RCO_RESUME=1 bash scripts/run_gsq.sh
-```
-
-The relevant controls are:
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `GSQ_MAX_LAYERS` | all | Limit GSQ to the first N decoder layers; 1 means layer 0 only. |
-| `GSQ_RESUME` | 0 | Resume the latest GSQ run, or the run selected by `GSQ_RUN_ID`. |
-| `GSQ_RUN_ID` | latest | Select a specific GSQ run when `GSQ_RESUME=1`. |
-| `GSQ_AUDIT` | 0 | Audit GSQ artifacts after the run. |
-| `GSQ_AUDIT_LAYER` | 0 | Select the layer for the GSQ artifact audit. |
-| `GSQ_RCO` | 0 | Continue automatically from GSQ through the RCO audit and quality comparison. |
-| `RCO_RESUME` | 0 | Resume RCO expert quantization for the same GSQ run. |
-| `RCO_SAVE_DIR` | per GSQ run | Override the RCO database root. |
-
-The combined mode currently targets layer 0 because the GSQ-to-RCO bridge and quality capture are implemented for that decoder layer. It uses the official GSQ C4 dataset loader and the RCO C4 calibration path.
-
-The combined run produces these artifacts:
+The model lineage is grouped by GSQ run ID:
 
 ```text
 /server/models/gemma4-gsq-rco/
 ├── gsq/<model>/checkpoints/<run_id>/
-│   └── audit/layer-000.json
-├── gsq-rco-input/<run_id>/<model>/
-│   ├── model.safetensors.index.json
-│   └── gsq-rco-input.json
-└── rco-gsq/<run_id>/<model>/4bit/
-    ├── rco-resume.json
-    ├── rtn-fallback-report.json
-    ├── audit/layer-000.json
-    └── gsq-rco-quality.json
+├── gsq-rco-input/<model>/<run_id>/
+├── rco/<run_id>/<model>/4bit/
+├── rco-build/<model>/<run_id>/
+└── gemma4-a4b-gsq-rco-13750MiB.gguf
 ```
 
-The GSQ audit verifies packed dense MLP weights, all 128 experts and their gate/up/down projections, the required layer-state shards, quantization scales, and decompression. It hashes the source shards; the bridge rejects any checkpoint that changed after the audit.
+The final GGUF path can be changed with `GGUF_OUTPUT`. The target size can be changed with `--target-size` or `GGUF_TARGET_SIZE`. The precomputed model-matched importance matrix is selected automatically when it is present; set `IMATRIX_FILE` to use another existing matrix.
 
-The bridge dequantizes the audited GSQ layer into an RCO-compatible Safetensors overlay. It reuses original checkpoint shards through symlinks and overrides the audited layer-0 dense MLP, fused expert weights, and remaining layer-state tensors. RCO therefore starts from the actual GSQ layer-0 weights, not the original FP32 weights. RCO writes its own 3/4/5/8-bit candidates and QParams; GSQ packed weights are not mislabeled as RCO candidates.
+The RCO average-bit target defaults to 4.5 bits over the routed expert weights. Search steps and calibration settings can be overridden with `RCO_SEARCH_STEPS`, `RCO_SEARCH_SAMPLES`, `RCO_CALIBRATION_TOKENS`, and `RCO_SEQUENCE_LENGTH`.
 
-The quality report compares three layer-output paths on identical C4 calibration inputs and identical layer inputs: original FP32 versus GSQ, GSQ/RCO versus GSQ, and GSQ/RCO versus original FP32. It records the RCO calibration bitwidth and candidate bitwidths, plus MSE, RMSE, relative L2 error, cosine similarity, maximum absolute error, and relative-L2 improvement. Lower relative L2 versus FP32 is better. This is a layer-0 reconstruction comparison, not a held-out perplexity benchmark or a full-model quality result. A lower error is evidence about this layer and calibration set only; it does not guarantee better end-to-end model quality.
+### Individual quantization stages
 
-## RCO to GGUF run
-
-Run the complete RCO pipeline:
+The individual launchers remain available for diagnosis and controlled continuation:
 
 ```bash
-bash scripts/run_rco_pipeline.sh
-```
-
-The stages are:
-
-1. Upstream RCO FastOBQ calibration and quantization for each routed expert, with 3/4/5/8-bit candidates. Dense MLP and attention weights stay FP32 in the HF intermediate; the GGUF export maps them to Q8_0.
-2. Upstream RCO projected-Gumbel bitwidth search, grouped per expert.
-3. RCO fake-quant HF checkpoint materialization.
-4. GGUF conversion, reuse of the precomputed model-matched importance matrix (or C4-based matrix generation as a fallback), and size-targeted llama.cpp quantization.
-
-The RCO database is written to:
-
-```text
-/server/models/gemma4-gsq-rco/rco/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit
-```
-
-The fake-quant HF checkpoint and BF16 GGUF conversion intermediate are staged under `/server/models/gemma4-gsq-rco`, matching the current runner defaults. RCO search disk-offload uses local `/models` storage. Hugging Face cache settings remain globally managed and are inherited unchanged. The precomputed imatrix at `/models` is reused by default, so no additional prompt export or matrix-generation pass is needed. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained under `/server/models/gemma4-gsq-rco/rco-hf`. The final GGUF is written to `/server/models/gemma4-gsq-rco`.
-
-The RCO search defaults to a 4.5-bit average budget over expert weights. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator. Set `GGUF_TENSOR_TYPE_FILE` to use a different llama.cpp tensor override file.
-
-llama.cpp must provide `llama-quantize` under `/models/llama.cpp/build/bin`. `llama-imatrix` is additionally required only when no precomputed matrix is available and the C4 fallback must generate one.
-
-## Individual RCO stages
-
-```bash
+bash scripts/run_gsq.sh
 bash scripts/run_rco_quantize.sh
 bash scripts/run_rco_search.sh
 bash scripts/run_rco_build.sh
 bash scripts/run_gguf_export.sh
 ```
 
-Set `FORCE=1` on the full pipeline to delete and rebuild the existing RCO database, HF output checkpoint, and generated GGUF files. Use it only when a complete rebuild is intended. Set `LLAMA_CPP_ROOT` only if llama.cpp is not at `/models/llama.cpp`.
+`run_gsq.sh` runs GSQ only. `run_rco_quantize.sh` runs RCO FastOBQ only. `audit.sh` verifies and reports artifacts only. The top-level `run.sh` is the supported end-to-end entry point.
 
 ## Real Gemma 4 MoE layer qualification
 
@@ -635,9 +576,9 @@ The tests cover the zero-token RTN fallback, the layer-at-a-time Safetensors loa
 
 ## Important implementation boundary
 
-GSQ and RCO remain separate upstream algorithms with different checkpoint and calibration formats. The default GSQ and RCO pipelines are independent reference runs. The optional sequential experiment is controlled through `GSQ_RCO=1` on the single `scripts/run_gsq.sh` entry point: it audits GSQ first, dequantizes the selected GSQ layer into an RCO-compatible Safetensors overlay, then runs RCO FastOBQ on those GSQ-derived weights and performs both audits plus the quality comparison. The bridge does not treat GSQ packed tensors as RCO candidates or copy GSQ quantization parameters into RCO QParams.
+GSQ and RCO remain distinct upstream algorithms, but the supported end-to-end run connects their weight data across every decoder layer. RCO FastOBQ consumes the full GSQ-derived checkpoint; Search and Build consume the resulting RCO candidates and QParams. The resulting materialized model is exported once to the final GGUF. The read-only audit verifies the source checkpoints, RCO candidate/QParams reconstruction, replay records, and per-layer GSQ-to-RCO output comparisons.
 
-The integration code is source-checked against the upstream APIs and includes local preflight checks. A complete 30-layer run on the Radeon Pro WX 9100, a successful GGUF conversion, and the final 13,750 MiB file size have not yet been executed or verified in this environment.
+The integration and launchers are covered by source-level tests and GitHub Actions. The complete production run, target-GPU performance, and final size-targeted GGUF still require execution and validation on the Gemma 4 host.
 
 ## Storage I/O validation (2026-12-06)
 
@@ -650,4 +591,4 @@ Measured on the GFX900 host using a temporary 512 MiB file on `/server/models`:
 - File-size validation passed; the temporary test file was removed successfully.
 - Scratch filesystem `/daten`: 2.7 TB total, 2.5 TB used, 135 GB available (95% used) at validation.
 
-The measured `/server` throughput is close to the 1 Gbit/s network limit and is accepted for the planned RCO expert-artifact workload. The approximately 436.03 GiB expert-artifact footprint fits within the measured 988 GB available capacity. The pipeline now places temporary search offload under local `/models`; Hugging Face cache paths remain globally managed by the host. Do not move the base model. The `/daten` figures above are the recorded scratch-filesystem measurements from that validation date.
+The measured `/server` throughput is close to the 1 Gbit/s network limit and is accepted for the planned RCO expert-artifact workload. The approximately 436.03 GiB expert-artifact footprint fits within the measured 988 GB available capacity. The pipeline now places temporary search offload under local `/models`; Do not move the base model. The `/daten` figures above are the recorded scratch-filesystem measurements from that validation date.

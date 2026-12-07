@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/runtime.sh"
 gsq_rco_log_stage "${BASH_SOURCE[0]}"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
-MODEL_DIR="${RCO_BUILD_DIR:-/server/models/gemma4-gsq-rco/rco-hf}"
+MODEL_DIR="${GGUF_MODEL_DIR:-${RCO_BUILD_DIR:-/server/models/gemma4-gsq-rco/rco-hf}}"
 OUTPUT_DIR="${GGUF_OUTPUT_DIR:-/server/models/gemma4-gsq-rco/gguf-work}"
 LLAMA_CPP_ROOT="${LLAMA_CPP_ROOT:-/models/llama.cpp}"
 TENSOR_TYPES="${GGUF_TENSOR_TYPE_FILE:-$ROOT/configs/gemma4_26b_a4b.tensor-types.example}"
@@ -103,6 +103,10 @@ echo "[4/4] Quantize to the requested GGUF file-size budget."
   --target-size "$TARGET_SIZE" \
   "$BF16_GGUF" "$FINAL_GGUF"
 
+if [[ ! -s "$FINAL_GGUF" ]]; then
+  echo "GGUF quantizer exited without producing a non-empty output: $FINAL_GGUF" >&2
+  exit 1
+fi
 echo "GGUF output: $FINAL_GGUF"
 du -h "$FINAL_GGUF"
 

@@ -24,6 +24,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_install_gsq.py'
       - name: Validate GSQ dtype runtime selection
         run: python -m unittest discover -s tests -p 'test_gsq_dtype.py'
+      - name: Validate end-to-end GSQ/RCO pipeline contract
+        run: python -m unittest discover -s tests -p 'test_pipeline_contract.py' -v
       - name: Validate RCO distributed network binding
         run: python -m unittest discover -s tests -p 'test_rco_launcher_config.py'
       - name: Validate GSQ/RCO quality comparison

@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -435,30 +436,281 @@ def build_overlay(
     return expected_manifest
 
 
+
+def build_full_overlay(
+    base_model: Path,
+    gsq_run_dir: Path,
+    audit_dir: Path,
+    output_dir: Path,
+    *,
+    num_layers: int,
+    experts: int,
+    group_size: int,
+    bits: int,
+) -> dict:
+    """Build one indexed RCO input checkpoint from every audited GSQ layer."""
+    base_model = base_model.expanduser().resolve()
+    gsq_run_dir = gsq_run_dir.expanduser().resolve()
+    audit_dir = audit_dir.expanduser().resolve()
+    output_dir = output_dir.expanduser().resolve()
+
+    if num_layers < 1:
+        raise ValueError("num_layers must be positive.")
+    if not base_model.is_dir() or not (base_model / "config.json").is_file():
+        raise FileNotFoundError(f"Invalid base model directory: {base_model}")
+    progress_path = gsq_run_dir / "progress.json"
+    if not progress_path.is_file():
+        raise FileNotFoundError(f"Missing GSQ progress file: {progress_path}")
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    if int(progress.get("last_completed_layer", -1)) != num_layers - 1:
+        raise RuntimeError(
+            "GSQ run is incomplete: "
+            f"last_completed_layer={progress.get('last_completed_layer')}, "
+            f"expected={num_layers - 1}."
+        )
+
+    source_index, shard_names, index_path = _load_source_index(base_model)
+    weight_map = dict(source_index["weight_map"])
+    source_hashes = {"config.json": _sha256(base_model / "config.json")}
+    if index_path is not None:
+        source_hashes["model.safetensors.index.json"] = _sha256(index_path)
+
+    layer_records = []
+    audit_hashes = {}
+    expected_audit_names = []
+
+    for layer in range(num_layers):
+        audit_path = audit_dir / f"layer-{layer:03d}.json"
+        if not audit_path.is_file():
+            raise FileNotFoundError(f"Missing GSQ audit report: {audit_path}")
+        audit = json.loads(audit_path.read_text(encoding="utf-8"))
+        if (
+            audit.get("status") != "PASS"
+            or audit.get("algorithm") != "GSQ"
+            or Path(audit.get("run_dir", "")).resolve() != gsq_run_dir
+            or int(audit.get("decoder_layer", -1)) != layer
+            or int(audit.get("experts", -1)) != experts
+            or int(audit.get("group_size", -1)) != group_size
+            or int(audit.get("bitwidth", -1)) != bits
+        ):
+            raise RuntimeError(f"GSQ audit report does not match layer {layer}: {audit_path}")
+
+        audited_hashes = audit.get("source_sha256")
+        if not isinstance(audited_hashes, dict):
+            raise RuntimeError(f"GSQ audit report has no source hashes: {audit_path}")
+        layer_files = [
+            gsq_run_dir / f"model_language_model_layers_{layer}_mlp.safetensors",
+            *[
+                gsq_run_dir / f"model_language_model_layers_{layer}_experts_{expert}.safetensors"
+                for expert in range(experts)
+            ],
+            *[
+                gsq_run_dir / f"model_language_model_layers_{layer}_{stem}.safetensors"
+                for stem in STATE_SHARDS
+            ],
+        ]
+        for path in layer_files:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing GSQ layer file: {path}")
+            current_hash = _sha256(path)
+            if audited_hashes.get(path.name) != current_hash:
+                raise RuntimeError(
+                    f"GSQ checkpoint changed after its audit: {path.name}. "
+                    "Re-run audit.sh MODE=GSQ."
+                )
+            source_hashes[path.name] = current_hash
+
+        audit_hash = _sha256(audit_path)
+        audit_hashes[audit_path.name] = audit_hash
+        layer_records.append({
+            "layer": layer,
+            "audit_report": str(audit_path),
+            "audit_sha256": audit_hash,
+            "source_files": [path.name for path in layer_files],
+            "override_file": f"gsq-layer-{layer:03d}-weights.safetensors",
+        })
+        expected_audit_names.append(audit_path.name)
+
+    expected_manifest = {
+        "schema_version": 2,
+        "status": "PASS",
+        "method": "Full-model GSQ dequantization followed by RCO FastOBQ",
+        "base_model": str(base_model),
+        "gsq_run_id": progress.get("run_id") or gsq_run_dir.name,
+        "gsq_run_dir": str(gsq_run_dir),
+        "decoder_layers": num_layers,
+        "experts": experts,
+        "bitwidth": bits,
+        "group_size": group_size,
+        "audit_reports": expected_audit_names,
+        "audit_sha256": audit_hashes,
+        "source_sha256": source_hashes,
+        "layers": layer_records,
+    }
+
+    manifest_path = output_dir / "gsq-rco-input.json"
+    if output_dir.exists():
+        if not manifest_path.is_file():
+            raise FileExistsError(
+                f"GSQ/RCO input already exists without a provenance manifest: {output_dir}"
+            )
+        previous = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if previous != expected_manifest:
+            raise RuntimeError(
+                "Existing GSQ/RCO input does not match this GSQ run. "
+                "Use FORCE=1 to rebuild the generated overlay."
+            )
+        required_outputs = [
+            output_dir / "model.safetensors.index.json",
+            *[output_dir / item["override_file"] for item in layer_records],
+        ]
+        missing = [str(path) for path in required_outputs if not path.is_file()]
+        if missing:
+            raise RuntimeError("Existing GSQ/RCO input is incomplete: " + ", ".join(missing))
+        print(f"[GSQ/RCO BRIDGE] Reusing validated input checkpoint: {output_dir}", flush=True)
+        return expected_manifest
+
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    temporary_dir = Path(
+        tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=str(output_dir.parent))
+    )
+    total_original_bytes = 0
+    total_replacement_bytes = 0
+    bridge_started = time.perf_counter()
+    try:
+        for shard_name in shard_names:
+            source = base_model / shard_name
+            if not source.is_file():
+                raise FileNotFoundError(f"Missing base model shard: {source}")
+            os.symlink(source, temporary_dir / shard_name)
+
+        for source in base_model.iterdir():
+            if not source.is_file() or source.name in {
+                "model.safetensors.index.json",
+                "model.safetensors",
+            }:
+                continue
+            if source.suffix in {".safetensors", ".bin", ".pt", ".pth"}:
+                continue
+            target = temporary_dir / source.name
+            if not target.exists():
+                os.symlink(source, target)
+
+        old_total_size = int(source_index.get("metadata", {}).get("total_size", 0))
+        for layer in range(num_layers):
+            overrides = _build_overrides(
+                gsq_run_dir,
+                set(weight_map),
+                layer=layer,
+                experts=experts,
+                group_size=group_size,
+                bits=bits,
+            )
+            missing = sorted(set(overrides) - set(weight_map))
+            if missing:
+                raise RuntimeError(
+                    f"Base model index is missing GSQ layer-{layer} tensors: {missing[:8]}"
+                )
+
+            override_name = f"gsq-layer-{layer:03d}-weights.safetensors"
+            save_file(overrides, temporary_dir / override_name)
+            layer_replacement_bytes = sum(
+                int(tensor.numel() * tensor.element_size())
+                for tensor in overrides.values()
+            )
+
+            names_by_shard: dict[str, list[str]] = {}
+            for tensor_name in overrides:
+                source_shard = source_index["weight_map"][tensor_name]
+                names_by_shard.setdefault(source_shard, []).append(tensor_name)
+                weight_map[tensor_name] = override_name
+
+            layer_original_bytes = 0
+            for shard_name, tensor_names in names_by_shard.items():
+                with safe_open(
+                    str(base_model / shard_name),
+                    framework="pt",
+                    device="cpu",
+                ) as handle:
+                    for tensor_name in tensor_names:
+                        original = handle.get_tensor(tensor_name)
+                        replacement = overrides[tensor_name]
+                        if tuple(original.shape) != tuple(replacement.shape):
+                            raise RuntimeError(
+                                f"GSQ override shape mismatch for {tensor_name}: "
+                                f"{tuple(replacement.shape)} != {tuple(original.shape)}"
+                            )
+                        layer_original_bytes += int(
+                            original.numel() * original.element_size()
+                        )
+
+            total_original_bytes += layer_original_bytes
+            total_replacement_bytes += layer_replacement_bytes
+            del overrides
+
+            elapsed = max(time.perf_counter() - bridge_started, 0.001)
+            average = elapsed / (layer + 1)
+            remaining = average * (num_layers - layer - 1)
+            def fmt(seconds: float) -> str:
+                value = max(0, int(seconds))
+                hours, rest = divmod(value, 3600)
+                minutes, seconds_left = divmod(rest, 60)
+                return f"{hours:02d}:{minutes:02d}:{seconds_left:02d}"
+            print(
+                f"[GSQ/RCO BRIDGE] layers={layer + 1}/{num_layers} "
+                f"elapsed={fmt(elapsed)} ETA={fmt(remaining)} "
+                f"replacement={layer_replacement_bytes / (1024 ** 3):.2f} GiB",
+                flush=True,
+            )
+
+        index = {
+            "metadata": {
+                "total_size": max(
+                    0,
+                    old_total_size - total_original_bytes + total_replacement_bytes,
+                )
+            },
+            "weight_map": weight_map,
+        }
+        with (temporary_dir / "model.safetensors.index.json").open(
+            "w", encoding="utf-8"
+        ) as output:
+            json.dump(index, output, indent=2)
+            output.write("\n")
+
+        _atomic_json(temporary_dir / "gsq-rco-input.json", expected_manifest)
+        os.replace(temporary_dir, output_dir)
+    except BaseException:
+        shutil.rmtree(temporary_dir, ignore_errors=True)
+        raise
+
+    return expected_manifest
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-model", type=Path, required=True)
     parser.add_argument("--gsq-run-dir", type=Path, required=True)
     parser.add_argument("--audit-report", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--layer", type=int, default=0)
+    parser.add_argument("--num-layers", type=int, required=True)
+    parser.add_argument("--audit-dir", type=Path, required=True)
     parser.add_argument("--experts", type=int, default=128)
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--bits", type=int, default=4)
     args = parser.parse_args()
 
-    manifest = build_overlay(
+    manifest = build_full_overlay(
         args.base_model,
         args.gsq_run_dir,
-        args.audit_report,
+        args.audit_dir,
         args.output_dir,
-        layer=args.layer,
+        num_layers=args.num_layers,
         experts=args.experts,
         group_size=args.group_size,
         bits=args.bits,
     )
     print(
-        f"[GSQ/RCO BRIDGE] PASS layer={args.layer} "
+        f"[GSQ/RCO BRIDGE] PASS layers={manifest['decoder_layers']} "
         f"run_id={manifest['gsq_run_id']} output={args.output_dir}",
         flush=True,
     )

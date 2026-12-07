@@ -1008,6 +1008,34 @@ class Gemma4Quantizer(UpstreamQuantizer):
         handle.H = None
         handle.num_samples = 0
 
+    def _report_rco_expert_progress(
+        self,
+        block_id: int,
+        expert_id: int,
+        expert_count: int,
+    ) -> None:
+        completed = int(getattr(self, "_rco_experts_completed", 0)) + 1
+        self._rco_experts_completed = completed
+        total = int(getattr(self, "_rco_experts_total", 0))
+        if total < 1 or (completed != total and completed % 8 != 0):
+            return
+        elapsed = max(time.perf_counter() - self._rco_experts_started, 0.001)
+        rate = completed / elapsed
+        remaining = max(0, total - completed) / rate
+        def fmt(seconds: float) -> str:
+            value = max(0, int(seconds))
+            hours, rest = divmod(value, 3600)
+            minutes, seconds_left = divmod(rest, 60)
+            return f"{hours:02d}:{minutes:02d}:{seconds_left:02d}"
+        print(
+            f"[RCO PROGRESS] experts={completed}/{total} "
+            f"({100.0 * completed / total:.1f}%) "
+            f"current_layer={block_id + 1} current_expert={expert_id + 1}/{expert_count} "
+            f"elapsed={fmt(elapsed)} ETA_expert_quantization={fmt(remaining)} "
+            f"rate={rate:.2f} experts/s",
+            flush=True,
+        )
+
     def _quantize_cached_experts(
         self,
         block: nn.Module,
@@ -1043,6 +1071,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     device=device,
                     details=f"routed_tokens={gate_token_counts[expert_id]}",
                 )
+                self._report_rco_expert_progress(block_id, expert_id, expert_count)
                 if self.verbose:
                     from quant import dist_utils
                     dist_utils.print_on_main(
@@ -1130,6 +1159,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 device=device,
                 details=f"routed_tokens={gate_token_counts[expert_id]}",
             )
+            self._report_rco_expert_progress(block_id, expert_id, expert_count)
             if self.verbose and ((expert_id + 1) % 8 == 0 or expert_id + 1 == expert_count):
                 from quant import dist_utils
                 dist_utils.print_on_main(
@@ -1295,9 +1325,6 @@ class Gemma4Quantizer(UpstreamQuantizer):
         """Compare GSQ and FP32 block outputs before RCO modifies GSQ weights."""
         if os.environ.get("RCO_GSQ_INPUT", "0") != "1":
             return None
-        if block_id != 0:
-            return None
-
         base_model_path = os.environ.get("RCO_GSQ_BASE_MODEL")
         if not base_model_path:
             raise RuntimeError(
@@ -1475,6 +1502,9 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "calibration_tokens": int(os.environ.get("RCO_CALIBRATION_TOKENS", "32768")),
                 "sequence_length": int(os.environ.get("RCO_SEQUENCE_LENGTH", "512")),
             }
+            if not hasattr(self, "_gsq_rco_quality_records"):
+                self._gsq_rco_quality_records = []
+            self._gsq_rco_quality_records.append(self._gsq_rco_quality)
 
     def _quant_group(
         self,
@@ -1689,6 +1719,7 @@ class Gemma4Quantizer(UpstreamQuantizer):
             },
             "replay_validation": getattr(self, "_rtn_replay_records", []),
             "quality_comparison": getattr(self, "_gsq_rco_quality", None),
+            "quality_comparison_by_layer": getattr(self, "_gsq_rco_quality_records", []),
             "summary": {
                 "fallback_modules": len(records),
                 "fallback_experts": len({
@@ -1745,8 +1776,24 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     f"RCO_MAX_LAYERS must be between 1 and {len(blocks)}, got {max_layers}."
                 )
         self._rtn_max_layers = max_layers
+        active_blocks = blocks[:max_layers] if max_layers is not None else blocks
+        moe_layers = [
+            block for block in active_blocks
+            if bool(getattr(block, "enable_moe_block", False))
+        ]
+        expert_count = len(moe_layers[0].experts) if moe_layers else 0
+        self._rco_experts_completed = 0
+        self._rco_experts_total = len(moe_layers) * expert_count
+        self._rco_experts_started = time.perf_counter()
+        if self._rco_experts_total:
+            print(
+                f"[RCO PROGRESS] planned_experts={self._rco_experts_total} "
+                f"moe_layers={len(moe_layers)} experts_per_layer={expert_count}",
+                flush=True,
+            )
         self._rtn_replay_records = []
         self._gsq_rco_quality = None
+        self._gsq_rco_quality_records = []
         self._ensure_resume_manifest(bitwidth_options, calibration_bitwidth)
         if self._rco_resume_enabled:
             print(
@@ -1999,10 +2046,19 @@ class Gemma4Quantizer(UpstreamQuantizer):
             if value is not None:
                 cfg.use_cache = value
 
-        if os.environ.get("RCO_GSQ_INPUT", "0") == "1" and self._gsq_rco_quality is None:
-            raise RuntimeError(
-                "GSQ-seeded RCO run completed without a layer-0 quality comparison."
+        if os.environ.get("RCO_GSQ_INPUT", "0") == "1":
+            expected_quality_layers = (
+                max_layers if max_layers is not None else len(blocks)
             )
+            quality_layers = [
+                int(item["decoder_layer"])
+                for item in self._gsq_rco_quality_records
+            ]
+            if quality_layers != list(range(expected_quality_layers)):
+                raise RuntimeError(
+                    "GSQ-seeded RCO run has incomplete layer-quality records: "
+                    f"found {quality_layers}, expected {list(range(expected_quality_layers))}."
+                )
 
         report_wall = time.perf_counter()
         report_cpu = time.process_time()

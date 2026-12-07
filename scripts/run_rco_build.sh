@@ -5,8 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/runtime.sh"
 gsq_rco_log_stage "${BASH_SOURCE[0]}"
 MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
+MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL")}"
+MODEL_FOR_BUILD="${RCO_INPUT_MODEL:-$MODEL}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
-DATA_DIR="$RCO_SAVE_ROOT/$(basename "$MODEL")/4bit"
+DATA_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/4bit"
 OUTPUT_DIR="${RCO_BUILD_DIR:-/server/models/gemma4-gsq-rco/rco-hf}"
 SEARCH_JSON="${RCO_ASSIGNMENT_JSON:-}"
 
@@ -31,7 +33,7 @@ if [[ ! -f "$ROOT/vendor/RCO/run_build_checkpoint.py" ]]; then
   exit 2
 fi
 
-python "$ROOT/integration/preflight.py" --model "$MODEL" --mode rco
+python "$ROOT/integration/preflight.py" --model "$MODEL_FOR_BUILD" --mode rco
 
 if [[ "${FORCE:-0}" == "1" ]]; then
   rm -rf "$OUTPUT_DIR"
@@ -47,7 +49,7 @@ echo "RCO assignment: $SEARCH_JSON"
 echo "Output HF checkpoint: $OUTPUT_DIR"
 
 exec python "$ROOT/vendor/RCO/run_build_checkpoint.py" quant \
-  --model "$MODEL" \
+  --model "$MODEL_FOR_BUILD" \
   --config "$SEARCH_JSON" \
   --layer-dir "$DATA_DIR" \
   --output "$OUTPUT_DIR" \
