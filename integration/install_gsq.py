@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -14,6 +16,123 @@ try:
     from .fp32_gsq_patch import apply_fp32_runtime
 except ImportError:
     from fp32_gsq_patch import apply_fp32_runtime
+
+
+_GSQ_UPSTREAM_FILES = (
+    "main.py",
+    "src/config.py",
+    "src/models/base.py",
+    "src/models/gemma4.py",
+    "src/moe/router_cache.py",
+    "src/quantization/gumbel_quantizer_int.py",
+    "src/trainer.py",
+    "src/utils/progress_reporter.py",
+)
+
+
+def _restore_upstream_sources(gsq_root: Path) -> None:
+    """Restore files owned by this installer before applying integration patches."""
+    root = Path(gsq_root).resolve()
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        details = probe.stderr.strip() or "HEAD is unavailable"
+        raise SystemExit(
+            f"GSQ integration requires a valid Git checkout at {root}: {details}"
+        )
+
+    for relative_path in _GSQ_UPSTREAM_FILES:
+        result = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{relative_path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            details = result.stderr.strip() or "git show failed"
+            raise SystemExit(
+                f"Could not restore upstream GSQ source {relative_path}: {details}"
+            )
+        target = root / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(result.stdout, encoding="utf-8")
+
+
+def _assignment_targets_name(node: ast.AST, name: str) -> bool:
+    """Check whether an assignment node writes to the requested variable."""
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+    elif isinstance(node, ast.AnnAssign):
+        targets = [node.target]
+    else:
+        return False
+    return any(isinstance(target, ast.Name) and target.id == name for target in targets)
+
+
+def _set_step_report_interval(source: str) -> str:
+    """Replace the complete Python assignment, including multiline expressions."""
+    module = ast.parse(source)
+    train_layer = None
+    for class_node in module.body:
+        if not isinstance(class_node, ast.ClassDef):
+            continue
+        for child in class_node.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == "train_layer":
+                train_layer = child
+                break
+        if train_layer is not None:
+            break
+    if train_layer is None:
+        raise SystemExit("Could not locate QuantizationTrainer.train_layer().")
+
+    interval_nodes = [
+        node
+        for node in ast.walk(train_layer)
+        if _assignment_targets_name(node, "step_report_interval")
+    ]
+    steps_nodes = [
+        node
+        for node in ast.walk(train_layer)
+        if _assignment_targets_name(node, "steps_per_epoch")
+    ]
+    if len(interval_nodes) > 1:
+        raise SystemExit(
+            "Found multiple step_report_interval assignments in train_layer(); expected one."
+        )
+
+    expression = (
+        "max(1, steps_per_epoch // "
+        "max(1, self.config.logging.step_report_divisor))"
+    )
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+
+    if interval_nodes:
+        node = interval_nodes[0]
+        start = offsets[node.lineno - 1]
+        end = offsets[node.end_lineno]
+        indent = re.match(r"[ \t]*", lines[node.lineno - 1]).group(0)
+        replacement = f"{indent}step_report_interval = {expression}\n"
+        source = source[:start] + replacement + source[end:]
+    else:
+        if len(steps_nodes) != 1:
+            raise SystemExit(
+                "Could not locate a unique steps_per_epoch assignment in train_layer()."
+            )
+        node = steps_nodes[0]
+        end = offsets[node.end_lineno]
+        indent = re.match(r"[ \t]*", lines[node.lineno - 1]).group(0)
+        insertion = f"{indent}step_report_interval = {expression}\n"
+        source = source[:end] + insertion + source[end:]
+
+    ast.parse(source)
+    return source
 
 
 def patch_layer_scalar_save(source: str) -> str:
@@ -485,42 +604,7 @@ def patch_gsq_trainer_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream trainer progress import.")
         source = source.replace(old_import, new_import, 1)
 
-    interval_pattern = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)step_report_interval[ \t]*=[^\n]*$"
-    )
-    interval_matches = list(interval_pattern.finditer(source))
-    interval_value = (
-        "max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))"
-    )
-    if len(interval_matches) > 1:
-        raise SystemExit(
-            "Found multiple upstream Gumbel step-report interval assignments; "
-            "expected at most one."
-        )
-    if interval_matches:
-        match = interval_matches[0]
-        replacement = f"{match.group('indent')}step_report_interval = {interval_value}"
-        if match.group(0) != replacement:
-            source = source[:match.start()] + replacement + source[match.end():]
-    else:
-        steps_pattern = re.compile(
-            r"(?m)^(?P<indent>[ \t]*)steps_per_epoch[ \t]*=[^\n]*$"
-        )
-        steps_matches = list(steps_pattern.finditer(source))
-        if len(steps_matches) != 1:
-            raise SystemExit(
-                "Could not locate a unique steps_per_epoch assignment to insert "
-                "the Gumbel step-report interval; "
-                f"found {len(steps_matches)} assignment(s)."
-            )
-        match = steps_matches[0]
-        insertion = (
-            "\n"
-            + match.group("indent")
-            + "step_report_interval = "
-            + interval_value
-        )
-        source = source[:match.end()] + insertion + source[match.end():]
+    source = _set_step_report_interval(source)
 
     initial_pattern = re.compile(
         r"(?ms)^            if epoch == 0:\n.*?"
@@ -640,6 +724,8 @@ def main() -> int:
     main_py = root / "main.py"
     if not main_py.is_file() or not (root / "src" / "models" / "gemma4.py").is_file():
         raise SystemExit(f"{root} is not a supported IST-DASLab/GSQ checkout.")
+
+    _restore_upstream_sources(root)
 
     target = root / "src" / "models" / "gemma4_a4b.py"
     target.parent.mkdir(parents=True, exist_ok=True)

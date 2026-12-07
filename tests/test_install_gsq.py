@@ -1,13 +1,83 @@
+import ast
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from io import StringIO
 
 from integration.install_gsq import (
+    _restore_upstream_sources,
+    _set_step_report_interval,
     patch_gsq_main_progress,
     patch_gsq_trainer_progress,
     patch_layer_scalar_save,
     patch_progress_reporter,
 )
+
+
+class UpstreamSourceRecoveryTests(unittest.TestCase):
+    def test_restores_all_installer_owned_files_from_git_head(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            requested = []
+
+            def fake_run(command, **kwargs):
+                requested.append(command)
+                if "rev-parse" in command:
+                    return subprocess.CompletedProcess(command, 0, stdout="HEAD\n", stderr="")
+                relative_path = command[-1].split("HEAD:", 1)[1]
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout=f"# pristine {relative_path}\n",
+                    stderr="",
+                )
+
+            with patch("integration.install_gsq.subprocess.run", side_effect=fake_run):
+                _restore_upstream_sources(root)
+
+            self.assertEqual(len(requested), 9)
+            self.assertEqual(
+                (root / "src" / "trainer.py").read_text(encoding="utf-8"),
+                "# pristine src/trainer.py\n",
+            )
+
+
+class StepReportIntervalAstTests(unittest.TestCase):
+    def test_replaces_complete_multiline_assignment(self):
+        source = """class QuantizationTrainer:
+    def train_layer(self):
+        steps_per_epoch = 16
+        step_report_interval = max(
+            1,
+            steps_per_epoch // self.config.logging.step_report_divisor,
+        )
+        return step_report_interval
+"""
+        patched = _set_step_report_interval(source)
+        ast.parse(patched)
+        self.assertIn(
+            "step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))",
+            patched,
+        )
+        self.assertNotIn("\n            1,\n", patched)
+        self.assertEqual(_set_step_report_interval(patched), patched)
+
+    def test_inserts_assignment_when_missing(self):
+        source = """class QuantizationTrainer:
+    def train_layer(self):
+        steps_per_epoch = 16
+        return steps_per_epoch
+"""
+        patched = _set_step_report_interval(source)
+        ast.parse(patched)
+        self.assertIn(
+            "steps_per_epoch = 16\n"
+            "        step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))",
+            patched,
+        )
 
 
 class PatchLayerScalarSaveTests(unittest.TestCase):
