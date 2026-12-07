@@ -215,7 +215,8 @@ def train_all_layers():
         )
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
-            model.offload_to_meta(current_layer)
+            model.offload_to_meta( current_layer )
+            report_pipeline("Offload completed")
 
             if max_layers is not None and count >= max_layers:
                 break
@@ -229,7 +230,7 @@ def get_model_wrapper():
         self.assertIn("num_layers=progress_total_layers)", patched)
         self.assertIn("report_layer_complete(layer_idx, progress_total_layers)", patched)
         self.assertLess(
-            patched.index("model.offload_to_meta(current_layer)"),
+            patched.index("model.offload_to_meta( current_layer )"),
             patched.index("report_layer_complete("),
         )
 
@@ -250,7 +251,8 @@ def train_all_layers():
         )
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
-            model.offload_to_meta(current_layer)
+            model.offload_to_meta( current_layer )
+            report_pipeline("Offload completed")
 
             if max_layers is not None and count >= max_layers:
                 break

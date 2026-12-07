@@ -437,21 +437,28 @@ def patch_gsq_main_progress(source: str) -> str:
     if save_block in source:
         source = source.replace(save_block, plain_save_block, 1)
 
-    offload_block = '''            model.offload_to_meta(current_layer)
-
-            if max_layers is not None and count >= max_layers:'''
-    completed_offload_block = '''            model.offload_to_meta(current_layer)
-
-            if needs_training and not is_already_done and GLOBAL_RANK == 0:
-                report_layer_complete(layer_idx, progress_total_layers)
-                if hasattr(model, "gsq_eta_finish_layer"):
-                    model.gsq_eta_finish_layer(layer_idx)
-
-            if max_layers is not None and count >= max_layers:'''
-    if completed_offload_block not in source:
-        if offload_block not in source:
-            raise SystemExit("Could not locate the upstream layer offload boundary.")
-        source = source.replace(offload_block, completed_offload_block, 1)
+    # Mark the layer complete immediately after the actual offload operation.
+    completion_marker = 'if hasattr(model, "gsq_eta_finish_layer"):'
+    if completion_marker not in source:
+        offload_pattern = re.compile(
+            r"(?m)^(?P<indent>[ \t]*)model\.offload_to_meta\([^\n]*\)[ \t]*(?:#.*)?$"
+        )
+        offload_matches = list(offload_pattern.finditer(source))
+        if len(offload_matches) != 1:
+            raise SystemExit(
+                "Could not locate a unique upstream layer offload boundary; "
+                f"found {len(offload_matches)} matching call(s)."
+            )
+        match = offload_matches[0]
+        indent = match.group("indent")
+        completion_block = (
+            "\n\n"
+            + indent + "if needs_training and not is_already_done and GLOBAL_RANK == 0:\n"
+            + indent + "    report_layer_complete(layer_idx, progress_total_layers)\n"
+            + indent + "    if hasattr(model, \"gsq_eta_finish_layer\"):\n"
+            + indent + "        model.gsq_eta_finish_layer(layer_idx)\n"
+        )
+        source = source[:match.end()] + completion_block + source[match.end():]
     return source
 
 
