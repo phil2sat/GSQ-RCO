@@ -485,12 +485,42 @@ def patch_gsq_trainer_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream trainer progress import.")
         source = source.replace(old_import, new_import, 1)
 
-    old_interval = "        step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)"
-    new_interval = "        step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))"
-    if new_interval not in source:
-        if old_interval not in source:
-            raise SystemExit("Could not locate the upstream Gumbel step-report interval.")
-        source = source.replace(old_interval, new_interval, 1)
+    interval_pattern = re.compile(
+        r"(?m)^(?P<indent>[ \t]*)step_report_interval[ \t]*=[^\n]*$"
+    )
+    interval_matches = list(interval_pattern.finditer(source))
+    interval_value = (
+        "max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))"
+    )
+    if len(interval_matches) > 1:
+        raise SystemExit(
+            "Found multiple upstream Gumbel step-report interval assignments; "
+            "expected at most one."
+        )
+    if interval_matches:
+        match = interval_matches[0]
+        replacement = f"{match.group('indent')}step_report_interval = {interval_value}"
+        if match.group(0) != replacement:
+            source = source[:match.start()] + replacement + source[match.end():]
+    else:
+        steps_pattern = re.compile(
+            r"(?m)^(?P<indent>[ \t]*)steps_per_epoch[ \t]*=[^\n]*$"
+        )
+        steps_matches = list(steps_pattern.finditer(source))
+        if len(steps_matches) != 1:
+            raise SystemExit(
+                "Could not locate a unique steps_per_epoch assignment to insert "
+                "the Gumbel step-report interval; "
+                f"found {len(steps_matches)} assignment(s)."
+            )
+        match = steps_matches[0]
+        insertion = (
+            "\n"
+            + match.group("indent")
+            + "step_report_interval = "
+            + interval_value
+        )
+        source = source[:match.end()] + insertion + source[match.end():]
 
     initial_pattern = re.compile(
         r"(?ms)^            if epoch == 0:\n.*?"

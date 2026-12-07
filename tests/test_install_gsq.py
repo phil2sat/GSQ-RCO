@@ -273,6 +273,7 @@ class QuantizationTrainer:
     def train_layer(self):
         step = 0
         phase_start = time.time()
+        steps_per_epoch = (num_samples + batch_size - 1) // batch_size
         step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)
         micro = 1
         for epoch in range(num_epochs):
@@ -331,6 +332,29 @@ class QuantizationTrainer:
         self.assertNotIn("report_gumbel_step(step, num_training_steps", patched)
         self.assertNotIn("torch.cuda.empty_cache()", patched)
         self.assertIn("torch.cuda.synchronize(self.device)", patched)
+
+    def test_normalizes_variant_step_interval_assignment(self):
+        source = self._source().replace(
+            "        step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)",
+            "        step_report_interval=steps_per_epoch//self.config.logging.step_report_divisor",
+        )
+        patched = patch_gsq_trainer_progress(source)
+        self.assertIn(
+            "step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))",
+            patched,
+        )
+
+    def test_inserts_missing_step_interval_after_steps_per_epoch(self):
+        source = self._source().replace(
+            "        step_report_interval = max(1, steps_per_epoch // self.config.logging.step_report_divisor)\n",
+            "",
+        )
+        patched = patch_gsq_trainer_progress(source)
+        self.assertIn(
+            "steps_per_epoch = (num_samples + batch_size - 1) // batch_size\n"
+            "        step_report_interval = max(1, steps_per_epoch // max(1, self.config.logging.step_report_divisor))",
+            patched,
+        )
 
     def test_patch_is_idempotent(self):
         once = patch_gsq_trainer_progress(self._source())
