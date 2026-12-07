@@ -48,7 +48,7 @@ def _quantization_scheme(group_size: int, bits: int) -> SimpleNamespace:
 def _read_packed_weight(
     tensors,
     base_name: str,
-    expected_shape: tuple[int, int],
+    expected_shape: tuple[int, int] | None,
     compressor: PackedQuantizationCompressor,
     scheme: SimpleNamespace,
 ) -> dict:
@@ -62,13 +62,15 @@ def _read_packed_weight(
     packed = tensors[packed_key]
     scales = tensors[scale_key]
     stored_shape = tuple(int(value) for value in tensors[shape_key].reshape(-1).tolist())
-    if stored_shape != expected_shape:
+    if len(stored_shape) != 2 or any(value < 1 for value in stored_shape):
+        raise RuntimeError(f"Invalid stored matrix shape for {base_name}: {stored_shape}")
+    if expected_shape is not None and stored_shape != expected_shape:
         raise RuntimeError(
             f"Stored shape mismatch for {base_name}: {stored_shape} != {expected_shape}"
         )
     expected_scales = (
-        expected_shape[0],
-        (expected_shape[1] + scheme.weights.group_size - 1) // scheme.weights.group_size,
+        stored_shape[0],
+        (stored_shape[1] + scheme.weights.group_size - 1) // scheme.weights.group_size,
     )
     if tuple(scales.shape) != expected_scales:
         raise RuntimeError(
@@ -87,10 +89,10 @@ def _read_packed_weight(
         },
         scheme,
     )["weight"]
-    if tuple(decoded.shape) != expected_shape:
+    if tuple(decoded.shape) != stored_shape:
         raise RuntimeError(
             f"Decompressed shape mismatch for {base_name}: "
-            f"{tuple(decoded.shape)} != {expected_shape}"
+            f"{tuple(decoded.shape)} != {stored_shape}"
         )
     if not bool(torch.isfinite(decoded).all().item()):
         raise RuntimeError(f"Decompressed weight contains NaN/Inf: {base_name}")
@@ -161,12 +163,23 @@ def audit_layer(
         raise FileNotFoundError(f"Missing dense MLP checkpoint: {dense_path}")
     with safe_open(str(dense_path), framework="pt", device="cpu") as handle:
         dense_tensors = {name: handle.get_tensor(name) for name in handle.keys()}
-    for projection, shape in PROJECTIONS.items():
+    dense_shapes = {}
+    for projection in PROJECTIONS:
         name = f"{LAYER_PREFIX}.{layer}.mlp.{projection}"
-        record = _read_packed_weight(dense_tensors, name, shape, compressor, scheme)
+        record = _read_packed_weight(
+            dense_tensors, name, None, compressor, scheme
+        )
+        dense_shapes[projection] = tuple(record["weight_shape"])
         record.update({"module": name, "kind": "dense"})
         verified.append(record)
         packed_bytes += record["packed_bytes"]
+    if dense_shapes["gate_proj"] != dense_shapes["up_proj"]:
+        raise RuntimeError("GSQ dense gate_proj and up_proj shapes do not match")
+    if (
+        dense_shapes["down_proj"][0] != dense_shapes["gate_proj"][1]
+        or dense_shapes["down_proj"][1] != dense_shapes["gate_proj"][0]
+    ):
+        raise RuntimeError("GSQ dense down_proj shape is incompatible with gate/up")
 
     for expert_id in range(experts):
         expert_path = run_dir / (
