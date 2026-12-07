@@ -235,6 +235,8 @@ def _build_overrides(
                 device="cpu",
                 dtype=torch.float32,
             ).contiguous()
+            if not bool(torch.isfinite(restored).all().item()):
+                raise RuntimeError(f"GSQ layer state contains NaN/Inf: {tensor_name}")
             overrides[tensor_name] = restored
             restored_count += 1
         if restored_count == 0:
