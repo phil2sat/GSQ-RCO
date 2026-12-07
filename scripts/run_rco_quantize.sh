@@ -95,7 +95,7 @@ fi
 
 LAYER_DIR="$SAVE_DIR/$MODEL_NAME/4bit"
 
-export HF_HOME="${HF_HOME:-/daten/huggingface}"
+export HF_HOME="${HF_HOME:-/models/huggingface}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE:-$HF_HOME/hub}"
 export RCO_EXPERTS_ONLY=1

@@ -14,8 +14,8 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 | Model | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy` |
 | llama.cpp | `/models/llama.cpp` |
 | RCO database, search workspace, and final GGUF | `/server/models/gemma4-gsq-rco` |
-| Large HF/GGUF intermediates and search offload | `/daten/gemma4-gsq-rco` |
-| Hugging Face dataset cache | `/daten/huggingface` |
+| GSQ activation cache and RCO search offload | `/models/gemma4-gsq-rco` |
+| Hugging Face dataset/model cache | `/models/huggingface` |
 | GGUF target size | `13750MiB` |
 | Runtime dtype | FP32 (GFX900 runtime baseline) |
 | RCO FastOBQ input-column group size | 64 |
@@ -70,15 +70,15 @@ The runner prints the selected address, port, and interfaces before preflight. N
 | RCO FastOBQ candidates and qparams | `/server/models/gemma4-gsq-rco/rco/<model>/4bit` |
 | RCO search workspace | `/server/models/gemma4-gsq-rco/rco-search` |
 | RCO search assignment JSON | Alongside the candidate database in its `4bit` directory |
-| RCO HF fake-quant checkpoint | `/daten/gemma4-gsq-rco/rco-hf` |
-| RCO search disk-offload files | `/daten/gemma4-gsq-rco/rco-search-offload` |
-| GGUF conversion work, BF16 intermediate, prompts, and imatrix | `/daten/gemma4-gsq-rco/gguf-work` |
+| RCO HF fake-quant checkpoint | `/server/models/gemma4-gsq-rco/rco-hf` |
+| RCO search disk-offload files | `/models/gemma4-gsq-rco/rco-search-offload` |
+| GGUF conversion work, BF16 intermediate, prompts, and imatrix | `/server/models/gemma4-gsq-rco/gguf-work` |
 | Precomputed model-matched llama.cpp importance matrix | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` |
 | Final size-targeted GGUF | `/server/models/gemma4-gsq-rco/gemma4-a4b-13750MiB.gguf` |
 | llama.cpp checkout | `/models/llama.cpp` |
-| Hugging Face dataset/model cache | `/daten/huggingface` |
+| Hugging Face dataset/model cache | `/models/huggingface` |
 
-The RCO shell runners now default their persistent candidate database, search workspace, and final GGUF to `/server/models`. The large fake-quant HF checkpoint, GGUF conversion intermediate, importance matrix, Hugging Face caches, and RCO search disk-offload directory remain on `/daten` to avoid unnecessary network-backed scratch I/O. The original model and llama.cpp checkout remain at their existing `/models` paths.
+The RCO runners default their persistent candidate database, fake-quant HF checkpoint, GGUF conversion work, and final GGUF to `/server/models`. The GSQ activation cache, RCO search disk-offload directory, and Hugging Face caches default to local `/models` storage. The precomputed importance matrix and the original model and llama.cpp checkout remain at their existing `/models` paths.
 
 A precomputed importance matrix is already available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf`. It comes from the [mradermacher i1-GGUF repository](https://huggingface.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF), whose model card lists a dedicated 0.2 GB `imatrix` GGUF artifact for creating custom quants and identifies the matching SOMPOA-heresy fine-tune in its model lineage. The operator has confirmed that this is the intended model-specific matrix. `scripts/run_gguf_export.sh` automatically selects this file when it exists and `IMATRIX_FILE` has not been explicitly set. When selected, the runner skips both C4 prompt export and `llama-imatrix` generation; set `IMATRIX_FILE` to another existing matrix to override it. If the default file is absent, the runner falls back to generating a fresh matrix from C4.
 
@@ -179,7 +179,7 @@ For every remote task:
 
 - The RCO FastOBQ production-parameter microbenchmark passed: 8.9224 seconds per expert, with a linear projection of 9.517 hours for 3,840 experts. This is not a full database run.
 - The expert-artifact tensor footprint is approximately 436.03 GiB. The user has created `/server/models`; the current filesystem free-space and throughput checks are still pending.
-- The RCO runner defaults now place candidate data and the final GGUF under `/server/models/gemma4-gsq-rco`; temporary build/export files and search offload remain on `/daten`.
+- The RCO runner defaults place candidate data, the fake-quant HF checkpoint, GGUF conversion work, and the final GGUF under `/server/models/gemma4-gsq-rco`. GSQ activation cache, RCO search disk-offload, and Hugging Face caches default to local `/models` storage.
 - On 2026-12-07, the RCO quantizer was changed to instantiate the model on the meta device and load only the embedding and active decoder block from indexed Safetensors shards. It no longer calls `from_pretrained()` to materialize the complete checkpoint in host RAM.
 - MoE calibration now captures routed expert activations in bounded host RAM during one calibration sweep per decoder block. It quantizes one expert at a time, shares the gate/up input Hessian, and combines gate/up weights into one FastOBQ pass.
 - The streamed implementation has not yet been hardware-qualified. The 2026-12-07 retry ran the previous source commit `c5d549b9d628f87e507a3f8ebe3eae8e452e918e`, not the current streamed code. It was still loading the full checkpoint when it stopped; see the run record below. The next layer-0 run must measure checkpoint load, calibration, Hessians, FastOBQ, artifact writes, replay, total wall-clock, RAM/swap, and GPU memory before a new ETA is accepted.
@@ -565,7 +565,7 @@ The RCO database is written to:
 /server/models/gemma4-gsq-rco/rco/gemma-4-26B-A4B-it-SOMPOA-heresy/4bit
 ```
 
-The large HF checkpoint and BF16 GGUF are staged on `/daten` to keep the NVMe volume from filling. The precomputed imatrix at `/models` is reused by default, so no additional prompt export or matrix-generation pass is needed. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained on `/daten`. The final GGUF is written to `/server/models/gemma4-gsq-rco`.
+The fake-quant HF checkpoint and BF16 GGUF conversion intermediate are staged under `/server/models/gemma4-gsq-rco`, matching the current runner defaults. RCO search disk-offload and Hugging Face caches use local `/models` storage. The precomputed imatrix at `/models` is reused by default, so no additional prompt export or matrix-generation pass is needed. After a successful export, the BF16 GGUF conversion intermediate is removed by default; set `CLEAN_INTERMEDIATES=0` to keep it. The generated HF checkpoint is retained under `/server/models/gemma4-gsq-rco/rco-hf`. The final GGUF is written to `/server/models/gemma4-gsq-rco`.
 
 The RCO search defaults to a 4.5-bit average budget over expert weights. The GGUF stage defaults to 13,750 MiB. The tensor-type file pins attention and dense MLP matrices to Q8_0 and router/norm tensors to F32; expert matrices are left to llama.cpp's importance-matrix-guided target-size allocator. Set `GGUF_TENSOR_TYPE_FILE` to use a different llama.cpp tensor override file.
 
@@ -651,4 +651,4 @@ Measured on the GFX900 host using a temporary 512 MiB file on `/server/models`:
 - File-size validation passed; the temporary test file was removed successfully.
 - Scratch filesystem `/daten`: 2.7 TB total, 2.5 TB used, 135 GB available (95% used) at validation.
 
-The measured `/server` throughput is close to the 1 Gbit/s network limit and is accepted for the planned RCO expert-artifact workload. The approximately 436.03 GiB expert-artifact footprint fits within the measured 988 GB available capacity. Keep temporary search offload and Hugging Face caches on `/daten` as configured by the pipeline; do not move the base model.
+The measured `/server` throughput is close to the 1 Gbit/s network limit and is accepted for the planned RCO expert-artifact workload. The approximately 436.03 GiB expert-artifact footprint fits within the measured 988 GB available capacity. The pipeline now places temporary search offload and Hugging Face caches under local `/models`; do not move the base model. The `/daten` figures above are the recorded scratch-filesystem measurements from that validation date.

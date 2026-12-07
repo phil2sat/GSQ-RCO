@@ -29,6 +29,39 @@ class RcoLauncherNetworkTests(unittest.TestCase):
                 self.assertIn("integration/install_rco.py", source)
                 self.assertIn('--adapter "$ROOT/integration/rco_gemma4.py"', source)
 
+    def test_scratch_writes_default_to_local_models_storage(self) -> None:
+        gsq = (ROOT / "scripts" / "run_gsq.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            'GSQ_ACT_CACHE_DIR="${GSQ_ACT_CACHE_DIR:-/models/gemma4-gsq-rco/gsq/$MODEL_NAME/activation_cache}"',
+            gsq,
+        )
+        self.assertIn('HF_HOME="${HF_HOME:-/models/huggingface}"', gsq)
+
+        for relative_path in (
+            "scripts/run_rco_quantize.sh",
+            "scripts/run_rco_search.sh",
+            "scripts/run_rco_pipeline.sh",
+            "scripts/run_gguf_export.sh",
+        ):
+            with self.subTest(path=relative_path):
+                source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn('HF_HOME="${HF_HOME:-/models/huggingface}"', source)
+                self.assertNotIn("/daten/huggingface", source)
+
+        for relative_path in (
+            "scripts/run_rco_search.sh",
+            "scripts/run_rco_pipeline.sh",
+        ):
+            with self.subTest(path=relative_path):
+                source = (ROOT / relative_path).read_text(encoding="utf-8")
+                self.assertIn(
+                    "/models/gemma4-gsq-rco/rco-search-offload",
+                    source,
+                )
+                self.assertNotIn("/daten/gemma4-gsq-rco/rco-search-offload", source)
+
+        self.assertNotIn("/daten/gemma4-gsq-rco/gsq/", gsq)
+
     def test_quantization_uses_direct_single_worker_launch(self) -> None:
         source = (ROOT / "scripts" / "run_rco_quantize.sh").read_text(encoding="utf-8")
         self.assertNotRegex(source, LAUNCH_PATTERN)
