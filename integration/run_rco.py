@@ -299,16 +299,6 @@ def _force_ipv4_process_group() -> None:
                     init_method.replace("tcp://localhost:", "tcp://127.0.0.1:", 1),
                 )
 
-        effective_init_method = get_argument("init_method", 1)
-        print(
-            "[RCO DISTRIBUTED] init_process_group "
-            f"backend={get_argument('backend', 0)!r} "
-            f"init_method={effective_init_method!r} "
-            f"rank={get_argument('rank', 4)!r} "
-            f"world_size={get_argument('world_size', 3)!r} "
-            f"explicit_store={store is not None}",
-            flush=True,
-        )
         return original_init_process_group(*positional, **kwargs)
 
     dist.init_process_group = init_process_group
@@ -318,17 +308,11 @@ def _force_ipv4_process_group() -> None:
             positional = list(args)
             host = positional[0] if positional else kwargs.get("host_name")
             if host in {"localhost", "::1"}:
-                host = "127.0.0.1"
                 if positional:
-                    positional[0] = host
+                    positional[0] = "127.0.0.1"
                     kwargs.pop("host_name", None)
                 else:
-                    kwargs["host_name"] = host
-            port = positional[1] if len(positional) > 1 else kwargs.get("port")
-            print(
-                f"[RCO DISTRIBUTED] TCPStore host={host!r} port={port!r}",
-                flush=True,
-            )
+                    kwargs["host_name"] = "127.0.0.1"
             return original_tcp_store(*positional, **kwargs)
 
         # Patch only aliases that this PyTorch version actually exports.
@@ -336,19 +320,6 @@ def _force_ipv4_process_group() -> None:
             dist.TCPStore = tcp_store_ipv4
         if hasattr(c10d, "TCPStore"):
             c10d.TCPStore = tcp_store_ipv4
-    else:
-        print(
-            "[RCO DISTRIBUTED] TCPStore Python alias unavailable; "
-            "using IPv4 init_method enforcement only",
-            flush=True,
-        )
-
-    print(
-        f"[RCO DISTRIBUTED] IPv4 enforcement active; "
-        f"MASTER_ADDR={os.environ['MASTER_ADDR']} "
-        f"MASTER_PORT={os.environ.get('MASTER_PORT', '29500')}",
-        flush=True,
-    )
 
 
 def main() -> int:
