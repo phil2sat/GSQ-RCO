@@ -53,7 +53,7 @@ if [[ "$RCO_INPUT_GSQ" == "1" ]]; then
       --report "$GSQ_AUDIT_REPORT"
   fi
 
-  RCO_GSQ_INPUT_DIR="${RCO_GSQ_INPUT_DIR:-/server/models/gemma4-gsq-rco/gsq-rco-input/$MODEL_NAME/$GSQ_RUN_ID/layer-000}"
+  RCO_GSQ_INPUT_DIR="${RCO_GSQ_INPUT_DIR:-/server/models/gemma4-gsq-rco/gsq-rco-input/$GSQ_RUN_ID/$MODEL_NAME}"
   python "$ROOT/integration/gsq_rco_bridge.py" \
     --base-model "$BASE_MODEL" \
     --gsq-run-dir "$GSQ_RUN_DIR" \
