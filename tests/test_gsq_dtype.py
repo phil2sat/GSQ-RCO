@@ -9,8 +9,55 @@ from unittest.mock import patch
 from integration.fp32_gsq_patch import (
     normalize_gsq_dtype,
     patch_config_dtype_env,
+    patch_gemma_adapter,
     patch_router_cache,
 )
+
+
+
+class PatchGemmaAdapterTests(unittest.TestCase):
+    SOURCE = """import os
+import torch
+
+class Gemma4A4BWrapper:
+    def _collect_expert_calibration(self):
+        self._expert_calibration_cache = (hidden_batches, route_batches)
+
+    def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):
+        pass
+
+    def train_layer_streamed(self):
+            expert_gptq_losses = []
+            expert_gptq_durations = []
+            expert_train_durations = []
+            for expert_id in range(self.num_experts):
+                pass
+
+    def restore_checkpoint_tensor(self):
+            set_module_tensor_to_device(
+                model,
+                name,
+                device,
+                value=tensor,
+                dtype=tensor.dtype,
+            )
+"""
+
+    def test_patches_expert_loop_with_intervening_timing_lists(self):
+        patched = patch_gemma_adapter(self.SOURCE)
+        self.assertIn("expert_gptq_durations = []", patched)
+        self.assertIn("expert_train_durations = []", patched)
+        self.assertIn("for expert_id in self._expert_ids_to_train():", patched)
+        self.assertNotIn("for expert_id in range(self.num_experts):", patched)
+        self.assertIn("self._log_expert_routing(route_batches)", patched)
+        self.assertIn(
+            "dtype=self.dtype if tensor.is_floating_point() else tensor.dtype,",
+            patched,
+        )
+
+    def test_patch_is_idempotent(self):
+        once = patch_gemma_adapter(self.SOURCE)
+        self.assertEqual(patch_gemma_adapter(once), once)
 
 
 class NormalizeGsqDtypeTests(unittest.TestCase):

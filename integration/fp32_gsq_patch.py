@@ -402,12 +402,18 @@ def patch_gemma_adapter(source: str) -> str:
             "Gemma routing diagnostics",
         )
     if "for expert_id in self._expert_ids_to_train():" not in source:
-        source = _replace_once(
-            source,
-            "            expert_gptq_losses = []\n            for expert_id in range(self.num_experts):\n",
-            "            expert_gptq_losses = []\n            for expert_id in self._expert_ids_to_train():\n",
-            "selectable expert training loop",
+        loop_pattern = re.compile(
+            r"(?m)^(?P<indent>[ \t]*)for expert_id in range\(self\.num_experts\):[ \t]*$"
         )
+        loop_matches = list(loop_pattern.finditer(source))
+        if len(loop_matches) != 1:
+            raise RuntimeError(
+                "Missing or ambiguous patch anchor: selectable expert training loop; "
+                f"expected one loop, found {len(loop_matches)}"
+            )
+        match = loop_matches[0]
+        replacement = f"{match.group('indent')}for expert_id in self._expert_ids_to_train():"
+        source = source[:match.start()] + replacement + source[match.end():]
     source = _replace_once(
         source,
         "            dtype=tensor.dtype,\n",
