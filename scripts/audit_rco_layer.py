@@ -8,6 +8,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 
@@ -76,6 +78,72 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+
+class AuditProgress:
+    """Emit periodic, flushed progress and ETA while auditing large artifact sets."""
+
+    def __init__(self, total: int, interval_seconds: float = 10.0):
+        self.total = total
+        self.interval_seconds = interval_seconds
+        self.started = time.monotonic()
+        self.completed = 0
+        self.current = "initializing"
+        self.last_reported = 0
+        self.report_step = max(1, total // 64)
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._heartbeat, daemon=True)
+
+    def start(self) -> None:
+        self._emit("starting")
+        self.thread.start()
+
+    def set_current(self, description: str) -> None:
+        with self.lock:
+            self.current = description
+
+    def advance(self) -> None:
+        should_report = False
+        with self.lock:
+            self.completed += 1
+            if (
+                self.completed == self.total
+                or self.completed - self.last_reported >= self.report_step
+            ):
+                self.last_reported = self.completed
+                should_report = True
+        if should_report:
+            self._emit("progress")
+
+    def _emit(self, label: str) -> None:
+        with self.lock:
+            completed = self.completed
+            current = self.current
+        elapsed = max(time.monotonic() - self.started, 0.001)
+        percentage = 100.0 * completed / self.total if self.total else 100.0
+        rate = completed / elapsed
+        if completed and rate > 0:
+            remaining = (self.total - completed) / rate
+            eta = f"{remaining:.0f}s"
+        else:
+            eta = "calculating"
+        print(
+            f"[RCO AUDIT] {label}: {completed}/{self.total} "
+            f"({percentage:.1f}%) | {rate:.2f} pairs/s | "
+            f"elapsed={elapsed:.0f}s | ETA={eta} | current={current}",
+            flush=True,
+        )
+
+    def _heartbeat(self) -> None:
+        while not self.stop_event.wait(self.interval_seconds):
+            self._emit("working")
+
+    def finish(self) -> None:
+        self.stop_event.set()
+        if self.thread.is_alive():
+            self.thread.join()
+        self._emit("complete")
+
 def main() -> int:
     _ensure_isolated_runtime()
 
@@ -135,6 +203,17 @@ def main() -> int:
         for item in report.get("fallbacks", [])
     }
 
+    total_pairs = args.experts * len(projections) * len(args.bitwidths)
+    print(
+        f"[RCO AUDIT] Starting read-only artifact validation: "
+        f"layer={args.layer}, experts={args.experts}, "
+        f"projections={len(projections)}, bitwidths={args.bitwidths}, "
+        f"pairs={total_pairs}, database={args.database}",
+        flush=True,
+    )
+    progress = AuditProgress(total_pairs)
+    progress.start()
+
     for expert_id in range(args.experts):
         for projection, shape in projections.items():
             module_name = (
@@ -148,6 +227,10 @@ def main() -> int:
                 raise SystemExit(f"Group size does not divide {module_name} input width.")
 
             for bits in args.bitwidths:
+                progress.set_current(
+                    f"layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"projection={projection} bits={bits}"
+                )
                 candidate_path = layer_dir / f"{bits}.pth"
                 qparams_path = layer_dir / f"{bits}_qparams.pt"
                 if not candidate_path.is_file() or not qparams_path.is_file():
@@ -191,6 +274,9 @@ def main() -> int:
                     raise SystemExit(f"Quantized code outside {bits}-bit range: {qparams_path}")
                 torch.testing.assert_close(candidate, reconstructed, rtol=1e-5, atol=1e-6)
                 checked += 1
+                progress.advance()
+
+    progress.finish()
 
     expected_modules = args.experts * len(projections)
     fallback_count = len(fallback_modules)
