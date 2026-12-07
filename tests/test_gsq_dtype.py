@@ -33,6 +33,10 @@ class Gemma4A4BWrapper:
             for expert_id in range(self.num_experts):
                 pass
 
+    def save_expert_checkpoints(self):
+            for expert_id in range(self.num_experts):
+                pass
+
     def restore_checkpoint_tensor(self):
             set_module_tensor_to_device(
                 model,
@@ -48,7 +52,8 @@ class Gemma4A4BWrapper:
         self.assertIn("expert_gptq_durations = []", patched)
         self.assertIn("expert_train_durations = []", patched)
         self.assertIn("for expert_id in self._expert_ids_to_train():", patched)
-        self.assertNotIn("for expert_id in range(self.num_experts):", patched)
+        self.assertEqual(patched.count("for expert_id in range(self.num_experts):"), 1)
+        self.assertIn("def save_expert_checkpoints(self):", patched)
         self.assertIn("self._log_expert_routing(route_batches)", patched)
         self.assertIn(
             "dtype=self.dtype if tensor.is_floating_point() else tensor.dtype,",

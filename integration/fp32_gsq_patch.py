@@ -402,18 +402,30 @@ def patch_gemma_adapter(source: str) -> str:
             "Gemma routing diagnostics",
         )
     if "for expert_id in self._expert_ids_to_train():" not in source:
+        stream_start = source.find("        def train_layer_streamed(")
+        if stream_start < 0:
+            raise RuntimeError("Missing patch anchor: streamed expert training function")
+        stream_end = source.find("\\n    def ", stream_start)
+        if stream_end < 0:
+            stream_end = len(source)
+        stream_region = source[stream_start:stream_end]
+        loss_anchor = stream_region.find("            expert_gptq_losses = []")
+        if loss_anchor < 0:
+            raise RuntimeError("Missing patch anchor: streamed expert loss accumulator")
         loop_pattern = re.compile(
-            r"(?m)^(?P<indent>[ \t]*)for expert_id in range\(self\.num_experts\):[ \t]*$"
+            r"(?m)^(?P<indent>[ \\t]*)for expert_id in range\\(self\\.num_experts\\):[ \\t]*$"
         )
-        loop_matches = list(loop_pattern.finditer(source))
-        if len(loop_matches) != 1:
+        region_matches = list(loop_pattern.finditer(stream_region, loss_anchor))
+        if len(region_matches) != 1:
             raise RuntimeError(
                 "Missing or ambiguous patch anchor: selectable expert training loop; "
-                f"expected one loop, found {len(loop_matches)}"
+                f"expected one loop in train_layer_streamed, found {len(region_matches)}"
             )
-        match = loop_matches[0]
+        match = region_matches[0]
+        absolute_start = stream_start + match.start()
+        absolute_end = stream_start + match.end()
         replacement = f"{match.group('indent')}for expert_id in self._expert_ids_to_train():"
-        source = source[:match.start()] + replacement + source[match.end():]
+        source = source[:absolute_start] + replacement + source[absolute_end:]
     source = _replace_once(
         source,
         "            dtype=tensor.dtype,\n",
