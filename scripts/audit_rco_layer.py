@@ -238,11 +238,27 @@ def main() -> int:
                         f"Missing candidate or qparams for {module_name} at {bits} bits."
                     )
 
+                progress.set_current(
+                    f"loading candidate | layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"{projection} {bits}-bit"
+                )
                 candidate = torch.load(
                     candidate_path, map_location="cpu", weights_only=True
                 )
+                progress.set_current(
+                    f"loading qparams | layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"{projection} {bits}-bit"
+                )
                 bundle = load_qparams(layer_dir, bits)
+                progress.set_current(
+                    f"reconstructing | layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"{projection} {bits}-bit"
+                )
                 reconstructed = dequantize_from_qparams(bundle)
+                progress.set_current(
+                    f"checking tensors | layer={args.layer} expert={expert_id + 1}/{args.experts} "
+                    f"{projection} {bits}-bit"
+                )
 
                 if tuple(candidate.shape) != shape:
                     raise SystemExit(
