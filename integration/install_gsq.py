@@ -61,9 +61,8 @@ def patch_progress_reporter(source: str) -> str:
             '_SEP = "─" * 60\n_OUTPUT_LOCK = threading.Lock()\n_ACTIVE_PROGRESS = None',
             1,
         )
-    if "class LiveProgress:" not in source:
-        marker = "\ndef report_layer("
-        live_progress = '''
+    marker = "\ndef report_layer("
+    live_progress = '''
 
 class LiveProgress:
     """Render a compact, audit-style progress bar without flooding run logs."""
@@ -225,6 +224,18 @@ class LiveProgress:
 
 
 '''
+    if "class LiveProgress:" in source:
+        legacy_pattern = re.compile(
+            r"(?ms)^class LiveProgress:.*?(?=^def _close_progress_line\\(\\):)"
+        )
+        source, replaced = legacy_pattern.subn(
+            live_progress.strip() + "\\n\\n",
+            source,
+            count=1,
+        )
+        if replaced != 1:
+            raise SystemExit("Could not replace the existing GSQ progress renderer.")
+    else:
         if marker not in source:
             raise SystemExit("Could not locate the upstream progress reporter insertion point.")
         source = source.replace(marker, live_progress + "def report_layer(", 1)
