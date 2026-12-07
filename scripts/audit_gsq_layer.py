@@ -22,6 +22,18 @@ PROJECTIONS = {
     "down_proj": (2816, 704),
 }
 LAYER_PREFIX = "model.language_model.layers"
+STATE_SHARDS = (
+    "input_layernorm",
+    "self_attn",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+    "layer_scalar",
+    "router",
+    "pre_feedforward_layernorm_2",
+    "post_feedforward_layernorm_1",
+    "post_feedforward_layernorm_2",
+)
 
 
 def _sha256(path: Path) -> str:
@@ -214,18 +226,7 @@ def audit_layer(
 
     required_shards = [
         f"model_language_model_layers_{layer}_{name}.safetensors"
-        for name in (
-            "input_layernorm",
-            "self_attn",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-            "layer_scalar",
-            "router",
-            "pre_feedforward_layernorm_2",
-            "post_feedforward_layernorm_1",
-            "post_feedforward_layernorm_2",
-        )
+        for name in STATE_SHARDS
     ]
     missing_shards = [
         name for name in required_shards
@@ -243,6 +244,7 @@ def audit_layer(
             run_dir / f"model_language_model_layers_{layer}_experts_{expert_id}.safetensors"
             for expert_id in range(experts)
         ],
+        *[run_dir / name for name in required_shards],
     ]
     source_sha256 = {
         path.name: _sha256(path)
