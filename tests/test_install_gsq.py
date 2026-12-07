@@ -65,14 +65,24 @@ def report_gptq_calib(j, total, elapsed):
 
     def test_replaces_legacy_renderer_with_terminal_line_renderer(self):
         source = '''import os
+import sys
+import threading
+import time
 _SEP = "─" * 60
+_OUTPUT_LOCK = threading.Lock()
+_TTY_PROGRESS_WIDTH = 0
 
 class LiveProgress:
     def __init__(self):
         pass
 
 def _close_progress_line():
-    pass
+    global _TTY_PROGRESS_WIDTH
+    if sys.stdout.isatty() and _TTY_PROGRESS_WIDTH:
+        with _OUTPUT_LOCK:
+            sys.stdout.write("\\n")
+            sys.stdout.flush()
+            _TTY_PROGRESS_WIDTH = 0
 
 def report_layer(layer_idx, num_layers, stage, elapsed_total, **kw):
     pass
@@ -84,6 +94,8 @@ def report_gptq_calib(j, total, elapsed):
         self.assertIn('open("/dev/tty"', patched)
         self.assertIn('self.stream.write("\\r\\x1b[2K" + line)', patched)
         self.assertIn("if self.interactive:", patched)
+        self.assertIn("_ACTIVE_PROGRESS = None", patched)
+        self.assertNotIn("_TTY_PROGRESS_WIDTH", patched)
         self.assertNotIn("def __init__(self):", patched)
 
     def test_patch_is_idempotent(self):
