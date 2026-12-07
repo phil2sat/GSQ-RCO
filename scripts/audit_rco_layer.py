@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--report",
         type=Path,
-        default=save_dir / "rtn-fallback-report.json",
+        default=default_database / "rtn-fallback-report.json",
     )
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--experts", type=int, default=128)
