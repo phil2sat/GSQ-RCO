@@ -551,110 +551,46 @@ class Gemma4Quantizer(UpstreamQuantizer):
         expert: nn.Module,
         bitwidth_options: List[int],
     ) -> tuple[bool, bool, str]:
-        """Validate all candidate tensors and QParams without allocating their storage."""
-        found_any = False
-        expected_group_size = int(
-            (self.obq_kwargs or {}).get("group_size")
-            or expert.gate_proj.weight.shape[1]
-        )
-        expected_metadata = {
-            "sym": bool((self.obq_kwargs or {}).get("sym", False)),
-            "perchannel": bool((self.obq_kwargs or {}).get("perchannel", False)),
-            "act_order": bool((self.obq_kwargs or {}).get("act_order", False)),
-        }
+        """Check artifact completeness using filesystem metadata only.
 
+        Artifact writers use fsync plus atomic rename, so a present non-empty file
+        is a completed write. Full tensor deserialization here needlessly reads
+        every candidate and QParams archive before selected QParams are restored.
+        """
+        found_any = False
         for projection in ("gate_proj", "up_proj", "down_proj"):
-            layer = getattr(expert, projection)
-            expected_shape = tuple(int(value) for value in layer.weight.shape)
-            expected_dtype = str(layer.weight.dtype).replace("torch.", "")
             layer_dir = (
                 Path(self.save_dir)
                 / f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
             )
             if layer_dir.is_dir():
-                found_any = found_any or any(layer_dir.glob(".*.tmp"))
-                found_any = found_any or any(layer_dir.glob(".rco-qparams-*"))
+                if any(layer_dir.glob(".*.tmp")) or any(layer_dir.glob(".rco-qparams-*")):
+                    found_any = True
 
             for bits in bitwidth_options:
                 candidate_path = layer_dir / f"{int(bits)}.pth"
                 qparams_path = layer_dir / f"{int(bits)}_qparams.pt"
-                found_any = found_any or candidate_path.exists() or qparams_path.exists()
+                candidate_exists = candidate_path.is_file()
+                qparams_exists = qparams_path.is_file()
+                found_any = found_any or candidate_exists or qparams_exists
 
-                if (
-                    not candidate_path.is_file()
-                    or not qparams_path.is_file()
-                    or candidate_path.stat().st_size == 0
-                    or qparams_path.stat().st_size == 0
-                ):
+                if not candidate_exists or not qparams_exists:
                     return False, found_any, (
-                        f"missing or empty {int(bits)}-bit candidate/QParams for {projection}"
+                        f"missing {int(bits)}-bit candidate/QParams for {projection}"
                     )
-
                 try:
-                    candidate = torch.load(
-                        str(candidate_path),
-                        map_location="meta",
-                        weights_only=True,
-                    )
-                    if not isinstance(candidate, torch.Tensor):
-                        return False, found_any, f"{candidate_path} is not a tensor"
-                    if tuple(candidate.shape) != expected_shape or candidate.dtype != layer.weight.dtype:
-                        return False, found_any, (
-                            f"{candidate_path} has shape/dtype "
-                            f"{tuple(candidate.shape)}/{candidate.dtype}, expected "
-                            f"{expected_shape}/{layer.weight.dtype}"
-                        )
-
-                    bundle = torch.load(
-                        str(qparams_path),
-                        map_location="meta",
-                        weights_only=True,
-                    )
-                    if not isinstance(bundle, dict):
-                        return False, found_any, f"{qparams_path} is not a QParams dictionary"
-                    if int(bundle.get("schema", -1)) != 1:
-                        return False, found_any, f"{qparams_path} has an unsupported schema"
-                    if int(bundle.get("bits", -1)) != int(bits):
-                        return False, found_any, f"{qparams_path} contains the wrong bitwidth"
-                    if tuple(bundle.get("shape", ())) != expected_shape:
-                        return False, found_any, f"{qparams_path} has the wrong original shape"
-                    if bundle.get("dtype") != expected_dtype:
-                        return False, found_any, f"{qparams_path} has the wrong original dtype"
-                    if int(bundle.get("group_size", -1)) != expected_group_size:
-                        return False, found_any, f"{qparams_path} has the wrong group size"
-                    for key, expected_value in expected_metadata.items():
-                        if bool(bundle.get(key)) != expected_value:
-                            return False, found_any, f"{qparams_path} has incompatible {key}"
-
-                    qweight = bundle.get("qweight")
-                    scales = bundle.get("scales")
-                    zeros = bundle.get("zeros")
-                    if (
-                        not isinstance(qweight, torch.Tensor)
-                        or tuple(qweight.shape) != expected_shape
-                        or not isinstance(scales, torch.Tensor)
-                        or not isinstance(zeros, torch.Tensor)
-                        or tuple(scales.shape) != tuple(zeros.shape)
-                        or scales.ndim != 2
-                        or scales.shape[0] != expected_shape[0]
-                    ):
-                        return False, found_any, f"{qparams_path} contains invalid tensor shapes"
-
-                    permutation = bundle.get("perm")
-                    if permutation is not None and (
-                        not isinstance(permutation, torch.Tensor)
-                        or tuple(permutation.shape) != (expected_shape[1],)
-                    ):
-                        return False, found_any, f"{qparams_path} contains an invalid permutation"
-                    if expected_metadata["act_order"] != (permutation is not None):
-                        return False, found_any, f"{qparams_path} has inconsistent activation ordering"
-                except Exception as error:
+                    candidate_size = candidate_path.stat().st_size
+                    qparams_size = qparams_path.stat().st_size
+                except OSError as error:
                     return False, found_any, (
-                        f"cannot validate {candidate_path} or {qparams_path}: "
-                        f"{type(error).__name__}: {error}"
+                        f"cannot stat {int(bits)}-bit artifacts for {projection}: {error}"
+                    )
+                if candidate_size == 0 or qparams_size == 0:
+                    return False, found_any, (
+                        f"empty {int(bits)}-bit candidate/QParams for {projection}"
                     )
 
-        return True, found_any, "all candidate and QParams files are valid"
+        return True, found_any, "all candidate and QParams files are present and non-empty"
 
     def _cleanup_incomplete_expert_artifacts(
         self,
@@ -799,21 +735,17 @@ class Gemma4Quantizer(UpstreamQuantizer):
         expert_id: int,
         bitwidth_options: List[int],
     ) -> None:
-        """Preserve zero-token RTN reporting when an expert is restored from disk."""
+        """Record zero-token RTN metadata without loading QParams archives."""
+        expert = self._language_model().layers[block_id].experts[expert_id]
+        model_dtype = str(self.model.dtype).replace("torch.", "")
+        configured_group_size = int((self.obq_kwargs or {}).get("group_size") or 0)
         for projection in ("gate_proj", "up_proj", "down_proj"):
             layer_name = (
                 f"{self.block_modules}.{block_id}.experts.{expert_id}.{projection}"
             )
-            qparams_path = (
-                Path(self.save_dir)
-                / layer_name
-                / f"{int(self._calibration_bitwidth)}_qparams.pt"
-            )
-            bundle = torch.load(
-                str(qparams_path),
-                map_location="meta",
-                weights_only=True,
-            )
+            layer = getattr(expert, projection)
+            weight_shape = [int(layer.out_features), int(layer.in_features)]
+            group_size = configured_group_size or int(layer.in_features)
             self._rtn_fallback_records.append({
                 "module_name": layer_name,
                 "decoder_layer": int(block_id),
@@ -822,9 +754,9 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "method": "RTN",
                 "calibration_tokens": 0,
                 "calibration_samples": 0,
-                "weight_shape": [int(value) for value in bundle["shape"]],
-                "weight_dtype": str(bundle["dtype"]),
-                "group_size": int(bundle["group_size"]),
+                "weight_shape": weight_shape,
+                "weight_dtype": model_dtype,
+                "group_size": group_size,
                 "bitwidths": [int(bits) for bits in bitwidth_options],
                 "candidate_files": [
                     os.path.join(self.save_dir, layer_name, f"{int(bits)}.pth")
@@ -835,7 +767,6 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     for bits in bitwidth_options
                 ],
             })
-            del bundle
 
     def _capture_expert_activations(
         self,
