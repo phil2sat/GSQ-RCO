@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -68,6 +69,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--experts", type=int, default=128)
+    parser.add_argument("--audit-output", type=Path, default=None)
     parser.add_argument("--group-size", type=int, default=64)
     parser.add_argument("--bitwidths", type=int, nargs="+", default=[3, 4, 5, 8])
     parser.add_argument("--expected-replay-samples", type=int, default=1)
@@ -460,7 +462,33 @@ def main() -> int:
         "replay_records": len(replay_records),
         "database": str(args.database),
         "report": str(args.report),
+        "quality_comparison": report.get("quality_comparison"),
     }
+    audit_output = args.audit_output or (
+        args.database / "audit" / f"layer-{args.layer:03d}.json"
+    )
+    audit_output = audit_output.expanduser().resolve()
+    audit_output.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{audit_output.name}.",
+        suffix=".tmp",
+        dir=str(audit_output.parent),
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(summary, output, indent=2, sort_keys=True)
+            output.write("\\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, audit_output)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+    print(f"[RCO AUDIT] PASS report={audit_output}", flush=True)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
 
