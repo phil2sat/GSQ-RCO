@@ -67,14 +67,15 @@ python "$ROOT/integration/install_rco.py" \
   --rco "$ROOT/vendor/RCO" \
   --adapter "$ROOT/integration/rco_gemma4.py"
 
-exec python -m torch.distributed.run \
-  --rdzv-backend=static \
-  --nnodes=1 \
-  --nproc-per-node=1 \
-  --node-rank=0 \
-  --master-addr="$MASTER_ADDR" \
-  --master-port="$MASTER_PORT" \
-  "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
+# This job uses exactly one worker. Launch it directly to avoid torchrun's
+# independent rendezvous TCPStore, which can resolve localhost before the
+# worker-side IPv4 process-group patch is active.
+export RANK=0
+export WORLD_SIZE=1
+export LOCAL_RANK=0
+export LOCAL_WORLD_SIZE=1
+
+exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" quantize \
   --model_name_or_path "$MODEL" \
   --tokenizer_name "$MODEL" \
   --quantizable_modules '.*\\.experts\\.[0-9]+\\.(gate_proj|up_proj|down_proj)$' \
