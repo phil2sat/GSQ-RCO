@@ -185,10 +185,12 @@ class RCOInlineRunner:
             cpu_offload=self.quantizer.cpu_offload_activations,
         )
         blocks[0] = collector
+        sample_input_ids = []
         try:
             with torch.no_grad():
                 for _, kwargs in self.data_loader:
                     input_ids = kwargs["input_ids"].to(self.device)
+                    sample_input_ids.append(input_ids.detach().cpu())
                     try:
                         self.model(input_ids=input_ids)
                     except self._forward_interrupt:
@@ -196,20 +198,21 @@ class RCOInlineRunner:
         finally:
             blocks[0] = collector.module
 
-        if not collector.input_args or len(collector.input_args) != len(self.data_loader):
+        if (
+            not collector.input_args
+            or len(collector.input_args) != len(self.data_loader)
+            or len(sample_input_ids) != len(self.data_loader)
+        ):
             raise RuntimeError(
                 "RCO inline input capture count does not match the C4 calibration sequence count."
             )
 
-        for sample_index, (captured_args, captured_kwargs) in enumerate(
-            zip(collector.input_args, collector.input_kwargs)
+        for sample_index, (captured_args, input_ids) in enumerate(
+            zip(collector.input_args, sample_input_ids)
         ):
             if not captured_args or not isinstance(captured_args[0], torch.Tensor):
                 raise RuntimeError(f"RCO inline captured invalid hidden states at sample {sample_index}.")
-            if "input_ids" not in captured_kwargs:
-                raise RuntimeError(f"RCO inline captured no input_ids at sample {sample_index}.")
             hidden_states = captured_args[0].detach().to(device="cpu").contiguous()
-            input_ids = captured_kwargs["input_ids"].detach().to(device="cpu")
             self.input_args.append((hidden_states,))
             metadata = self.quantizer._prepare_layer_metadata(
                 input_ids.to(self.device),
