@@ -477,6 +477,11 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 "batch_size": self._calibration_batch_size(),
             },
             "experts_only": os.environ.get("RCO_EXPERTS_ONLY", "0") == "1",
+            "gsq_inline": {
+                "enabled": os.environ.get("RCO_INLINE_GSQ", "0") == "1",
+                "run_id": os.environ.get("RCO_GSQ_RUN_ID"),
+                "checkpoint_dir": os.environ.get("GSQ_RUN_DIR"),
+            },
         }
 
     @classmethod
@@ -1696,9 +1701,13 @@ class Gemma4Quantizer(UpstreamQuantizer):
             "method": "RTN",
             "algorithm": "RCO FastOBQ with zero-token RTN fallback",
             "input_mode": (
-                "GSQ-seeded"
-                if os.environ.get("RCO_GSQ_INPUT", "0") == "1"
-                else "original-model"
+                "GSQ-inline"
+                if os.environ.get("RCO_INLINE_GSQ", "0") == "1"
+                else (
+                    "GSQ-seeded"
+                    if os.environ.get("RCO_GSQ_INPUT", "0") == "1"
+                    else "original-model"
+                )
             ),
             "gsq_run_id": os.environ.get("RCO_GSQ_RUN_ID"),
             "model": getattr(self.model.config, "_name_or_path", None),
