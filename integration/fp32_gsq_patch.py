@@ -197,24 +197,24 @@ def patch_step_timing_base(source: str) -> str:
         step_timing=None,
     ):
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
         with torch.no_grad():
             out_fp = self.forward_with_quantized(batch, None, self_attn)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["reference_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
         out_q = self.forward_with_quantized(batch, quantized_weights, self_attn)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["quantized_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
         mse = self.loss_fn(out_q, out_fp)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["loss"] += time.perf_counter() - phase_start
 
         if not validation:
@@ -222,7 +222,7 @@ def patch_step_timing_base(source: str) -> str:
                 phase_start = time.perf_counter()
             (mse / accumulation_steps).backward()
             if step_timing is not None:
-                torch.cuda.synchronize(self.device)
+                torch.cuda.current_stream(self.device).synchronize()
                 step_timing["backward"] += time.perf_counter() - phase_start
 
         return mse.item()
@@ -252,12 +252,12 @@ def patch_step_timing_trainer(source: str) -> str:
                 "optimizer_step": 0.0,
             }
             torch.cuda.reset_peak_memory_stats(self.device)
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
 
         self.optimizer.zero_grad(set_to_none=True)
         if timings is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             timings["zero_grad"] += time.perf_counter() - phase_start
 
         batch_size, seq_len, hidden_dim = batch.shape
@@ -279,7 +279,7 @@ def patch_step_timing_trainer(source: str) -> str:
                 else:
                     quantized_weights[tensor_name] = quantizer.forward(temperature, scale)
             if timings is not None:
-                torch.cuda.synchronize(self.device)
+                torch.cuda.current_stream(self.device).synchronize()
                 timings["quantizer_forward"] += time.perf_counter() - phase_start
 
             soft_loss = self.model.calculate_mse(
@@ -298,7 +298,7 @@ def patch_step_timing_trainer(source: str) -> str:
             self.average_grads()
         self.optimizer.step()
         if timings is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             timings["optimizer_step"] += time.perf_counter() - phase_start
 
         quantized_weights.clear()
@@ -462,24 +462,24 @@ def patch_gemma_calculate_mse(source: str) -> str:
             )
 
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
         with torch.no_grad():
             reference = self._feedforward(batch, None)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["reference_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
         quantized = self._feedforward(batch, quantized_weights)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["quantized_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
         loss = self.loss_fn(quantized, reference)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["loss"] += time.perf_counter() - phase_start
 
         if not validation:
@@ -487,7 +487,7 @@ def patch_gemma_calculate_mse(source: str) -> str:
                 phase_start = time.perf_counter()
             (loss / accumulation_steps).backward()
             if step_timing is not None:
-                torch.cuda.synchronize(self.device)
+                torch.cuda.current_stream(self.device).synchronize()
                 step_timing["backward"] += time.perf_counter() - phase_start
         return loss.item()
 
@@ -521,7 +521,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
     ):
         layer = self.get_layer_module(self.current_layer_idx)
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
 
         with torch.no_grad():
@@ -536,7 +536,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
             ) * layer.layer_scalar
 
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["reference_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
@@ -551,7 +551,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
                 tensor = value[0] if isinstance(value, tuple) else value
                 zero_loss = zero_loss + tensor.sum() * 0.0
             if step_timing is not None:
-                torch.cuda.synchronize(self.device)
+                torch.cuda.current_stream(self.device).synchronize()
                 step_timing["quantized_forward"] += time.perf_counter() - phase_start
             if not validation:
                 (zero_loss / accumulation_steps).backward()
@@ -590,7 +590,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
         ) * layer.layer_scalar
 
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["quantized_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
@@ -600,7 +600,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
         loss = (quantized_rows - reference_rows).square().sum() / reference.numel()
 
         if step_timing is not None:
-            torch.cuda.synchronize(self.device)
+            torch.cuda.current_stream(self.device).synchronize()
             step_timing["loss"] += time.perf_counter() - phase_start
 
         if not validation:
@@ -608,7 +608,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
                 phase_start = time.perf_counter()
             (loss / accumulation_steps).backward()
             if step_timing is not None:
-                torch.cuda.synchronize(self.device)
+                torch.cuda.current_stream(self.device).synchronize()
                 step_timing["backward"] += time.perf_counter() - phase_start
         return loss.item()
 
@@ -674,7 +674,7 @@ def patch_gumbel_backward_timing(source: str) -> str:
         "        timing_enabled = os.environ.get(\"GSQ_STEP_TIMING\", \"0\") == \"1\"\n"
         "        if timing_enabled:\n"
         "            import time as _gsq_time\n"
-        "            torch.cuda.synchronize(ctx.device)\n"
+        "            torch.cuda.current_stream(ctx.device).synchronize()\n"
         "            _gsq_t0 = _gsq_time.perf_counter()\n",
         1,
     )
@@ -685,7 +685,7 @@ def patch_gumbel_backward_timing(source: str) -> str:
         soft_anchor,
         soft_anchor
         + "        if timing_enabled:\n"
-        + "            torch.cuda.synchronize(device)\n"
+        + "            torch.cuda.current_stream(device).synchronize()\n"
         + "            _gsq_rng_soft_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
         + "            _gsq_t0 = _gsq_time.perf_counter()\n",
         1,
@@ -697,14 +697,14 @@ def patch_gumbel_backward_timing(source: str) -> str:
         scale_anchor,
         scale_anchor
         + "        if timing_enabled:\n"
-        + "            torch.cuda.synchronize(device)\n"
+        + "            torch.cuda.current_stream(device).synchronize()\n"
         + "            _gsq_scale_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
         + "            _gsq_t0 = _gsq_time.perf_counter()\n",
         1,
     )
     method += (
         "        if timing_enabled:\n"
-        "            torch.cuda.synchronize(device)\n"
+        "            torch.cuda.current_stream(device).synchronize()\n"
         "            _gsq_logits_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
         "            print(\n"
         "                f\"[GSQ_QUANT_BACKWARD_TIMING] shape={tuple(quant_logits.shape)} \"\n"
