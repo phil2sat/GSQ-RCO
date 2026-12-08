@@ -7,6 +7,7 @@ from integration.fp32_gsq_patch import (
     patch_gemma_calculate_mse,
     patch_gemma_sparse_expert_load,
     patch_gemma_sparse_expert_mse,
+    patch_gemma_reference_timing,
     patch_gumbel_backward_timing,
 )
 
@@ -24,6 +25,7 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
             patch_gemma_calculate_mse,
             patch_gemma_sparse_expert_mse,
             patch_gemma_sparse_expert_load,
+            patch_gemma_reference_timing,
         ):
             source = patch(source)
 
@@ -40,6 +42,19 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("reference_expert = (", calculate_mse)
         self.assertIn("len(expert_ids) == 1", calculate_mse)
         self.assertIn("return self._calculate_single_expert_mse(", calculate_mse)
+
+    def test_reference_timing_patch_is_valid_and_idempotent(self):
+        source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
+            encoding="utf-8"
+        )
+        patched = patch_gemma_reference_timing(source)
+        ast.parse(patched)
+        self.assertIn("[GSQ_REFERENCE_TIMING]", patched)
+        self.assertIn("cache=hit", patched)
+        self.assertIn("cache=miss", patched)
+        self.assertIn("dense_mlp_ms=", patched)
+        self.assertIn("expert_moe_ms=", patched)
+        self.assertEqual(patch_gemma_reference_timing(patched), patched)
 
 
 class GumbelBackwardOptimizationPatchTests(unittest.TestCase):
