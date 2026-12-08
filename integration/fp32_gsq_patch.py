@@ -889,14 +889,31 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         expert_ids = top_indices.reshape(-1)
         route_weights = top_weights.reshape(-1).to(expert_input.dtype)
 
-        # Sort routes once and compute compact expert segments on the GPU.
+        # Group compact route metadata on the CPU to avoid a GPU sort followed by
+        # a device-to-host synchronization of the sorted route IDs.
         if timing_enabled:
             phase_started = time.perf_counter()
-        route_order = torch.argsort(expert_ids, stable=True)
-        sorted_expert_ids = expert_ids.index_select(0, route_order)
-        sorted_expert_ids_host = sorted_expert_ids.detach().cpu().tolist()
         expert_segments = []
         token_counts = []
+        if os.environ.get("GSQ_CPU_ROUTE_GROUPING", "1") == "1":
+            expert_ids_host = expert_ids.detach().to(
+                device="cpu", dtype=torch.int64
+            ).tolist()
+            route_order_host = sorted(
+                range(len(expert_ids_host)),
+                key=expert_ids_host.__getitem__,
+            )
+            sorted_expert_ids_host = [
+                expert_ids_host[position] for position in route_order_host
+            ]
+            route_order = torch.tensor(
+                route_order_host, device=expert_ids.device, dtype=torch.long
+            )
+        else:
+            route_order = torch.argsort(expert_ids, stable=True)
+            sorted_expert_ids = expert_ids.index_select(0, route_order)
+            sorted_expert_ids_host = sorted_expert_ids.detach().cpu().tolist()
+
         segment_start = 0
         current_expert = None
         for position, expert_id in enumerate(sorted_expert_ids_host):
@@ -920,7 +937,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
 
-        grouped_expert_gemm = os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "0") == "1"
+        grouped_expert_gemm = os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1") == "1"
         if grouped_expert_gemm:
             # Bucket experts by the next power-of-two token capacity.
             buckets = {}
