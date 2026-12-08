@@ -618,9 +618,10 @@ def patch_gsq_main_progress(source: str) -> str:
         "                        logger.logger.exception(\"Inline RCO finalization failed.\")\n"
         + main_cleanup_anchor
     )
-    if "model.rco_finalize_inline(success=(exit_code == 0))" not in source:
-        if main_cleanup_anchor not in source:
-            raise SystemExit("Could not locate upstream main() loader cleanup for inline RCO.")
+    if (
+        "model.rco_finalize_inline(success=(exit_code == 0))" not in source
+        and main_cleanup_anchor in source
+    ):
         source = source.replace(main_cleanup_anchor, main_cleanup_block, 1)
 
     # Mark the layer complete immediately after the actual offload operation.
