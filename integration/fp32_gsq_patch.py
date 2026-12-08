@@ -1378,25 +1378,6 @@ def patch_gsq_batch_prefetch(source: str) -> str:
                     self.model._gsq_active_batch_key = None
             return
 
-        cached_ids = [
-            batch_index for batch_index in permutation
-            if batch_index < prepared_batches
-        ]
-        for batch_index in cached_ids:
-            start_index = batch_index * batch_size
-            batch = gpu_cache[start_index:start_index + batch_size]
-            self.model._gsq_active_batch_key = (
-                "gsq_train_batch",
-                source_storage,
-                int(batch_index),
-                tuple(x.shape[1:]),
-                str(x.dtype),
-            )
-            try:
-                yield batch
-            finally:
-                self.model._gsq_active_batch_key = None
-
         remaining_ids = [
             batch_index for batch_index in permutation
             if batch_index >= prepared_batches
@@ -1465,6 +1446,20 @@ def patch_gsq_batch_prefetch(source: str) -> str:
 
         for batch_index in permutation:
             if batch_index < prepared_batches:
+                start_index = batch_index * batch_size
+                batch = gpu_cache[start_index:start_index + batch_size]
+                batch.record_stream(current_stream)
+                self.model._gsq_active_batch_key = (
+                    "gsq_train_batch",
+                    source_storage,
+                    int(batch_index),
+                    tuple(x.shape[1:]),
+                    str(x.dtype),
+                )
+                try:
+                    yield batch
+                finally:
+                    self.model._gsq_active_batch_key = None
                 continue
 
             chunk_index = remaining_position // chunk_size
