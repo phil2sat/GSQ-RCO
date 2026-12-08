@@ -652,7 +652,8 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
     # MLP, router, the sum over all experts with their original weights) is a
     # constant that depends only on the calibration sample. It was recomputed
     # for every step of every expert (~78 % of the step time). It is computed
-    # once per sample and layer, kept in host RAM, and copied to the GPU.
+    # once per sample and layer and kept resident on the GPU so expert steps do
+    # not repeatedly transfer the same reference tensors from host memory.
     # Disable with GSQ_REFERENCE_CACHE=0; cap with GSQ_REFERENCE_CACHE_GB.
     # ------------------------------------------------------------------
     @staticmethod
@@ -737,7 +738,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             size = sum(t.numel() * t.element_size() for t in tensors)
             limit = int(float(os.environ.get("GSQ_REFERENCE_CACHE_GB", "8")) * (1024 ** 3))
             if self._reference_cache_bytes + size <= limit:
-                self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)
+                self._reference_cache[key] = tuple(t.detach() for t in tensors)
                 self._reference_cache_bytes += size
             elif not self._reference_cache_full_warned:
                 self._reference_cache_full_warned = True
