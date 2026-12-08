@@ -257,7 +257,8 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
 
     def test_production_method_contains_both_execution_paths(self):
         self.assertIn("torch.bmm(", self.production_method_source)
-        self.assertIn('os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "0")', self.production_method_source)
+        self.assertIn("GSQ_GROUPED_EXPERT_GEMM", self.production_method_source)
+        self.assertIn("grouped_expert_gemm", self.production_method_source)
         self.assertIn("else:", self.production_method_source)
         self.assertIn("F.linear(x, gate_weight)", self.production_method_source)
 
@@ -328,11 +329,11 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
         )
 
         os.environ["GSQ_GROUPED_EXPERT_GEMM"] = "0"
-        reference_output = self.expert_method(
+        reference_output = type(self).expert_method(
             reference_harness, reference_harness.layer, reference_input, reference_weights
         )
         os.environ["GSQ_GROUPED_EXPERT_GEMM"] = "1"
-        grouped_output = self.expert_method(
+        grouped_output = type(self).expert_method(
             grouped_harness, grouped_harness.layer, grouped_input, grouped_weights
         )
         _assert_close(self, f"forward/tokens={token_count}", reference_output, grouped_output)
@@ -389,14 +390,14 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
             grouped_optimizer.zero_grad(set_to_none=True)
 
             os.environ["GSQ_GROUPED_EXPERT_GEMM"] = "0"
-            reference_output = self.expert_method(
+            reference_output = type(self).expert_method(
                 reference_harness,
                 reference_harness.layer,
                 batch.detach().clone(),
                 reference_weights,
             )
             os.environ["GSQ_GROUPED_EXPERT_GEMM"] = "1"
-            grouped_output = self.expert_method(
+            grouped_output = type(self).expert_method(
                 grouped_harness,
                 grouped_harness.layer,
                 batch.detach().clone(),
