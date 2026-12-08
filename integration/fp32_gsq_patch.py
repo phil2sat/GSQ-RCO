@@ -439,7 +439,7 @@ def patch_gemma_calculate_mse(source: str) -> str:
     start = source.index("    def calculate_mse(")
     end = source.index("    def _virtual_expert_linear(", start)
     current = source[start:end]
-    if "step_timing=None" in current and "step_timing=step_timing" in current:
+    if "step_timing=None" in current and "_single_expert_reference(layer, batch)" in current:
         return source
 
     method = '''    def calculate_mse(
@@ -461,17 +461,47 @@ def patch_gemma_calculate_mse(source: str) -> str:
                 step_timing=step_timing,
             )
 
+        layer = self.get_layer_module(self.current_layer_idx)
+        weight_names = tuple(quantized_weights) if isinstance(quantized_weights, dict) else ()
+        is_dense_moe = (
+            bool(getattr(layer, "enable_moe_block", False))
+            and any(".mlp." in name for name in weight_names)
+            and not any(".experts." in name for name in weight_names)
+        )
+
         if step_timing is not None:
             torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
-        with torch.no_grad():
-            reference = self._feedforward(batch, None)
+
+        if is_dense_moe:
+            # Populate the per-sample reference cache during dense training.
+            # The original MoE branch is shared by the reference and quantized
+            # dense outputs, so it only needs to be evaluated once.
+            _, base_sum, _, _, _, reference = self._single_expert_reference(
+                layer, batch
+            )
+        else:
+            with torch.no_grad():
+                reference = self._feedforward(batch, None)
+
         if step_timing is not None:
             torch.cuda.current_stream(self.device).synchronize()
             step_timing["reference_forward"] += time.perf_counter() - phase_start
             phase_start = time.perf_counter()
 
-        quantized = self._feedforward(batch, quantized_weights)
+        if is_dense_moe:
+            dense_output = self._dense_mlp(layer, batch, quantized_weights)
+            dense_output = layer.post_feedforward_layernorm_1(dense_output)
+            reference_expert = (
+                layer.post_feedforward_layernorm_2(base_sum).reshape_as(batch)
+            )
+            quantized = (
+                batch
+                + layer.post_feedforward_layernorm(dense_output + reference_expert)
+            ) * layer.layer_scalar
+        else:
+            quantized = self._feedforward(batch, quantized_weights)
+
         if step_timing is not None:
             torch.cuda.current_stream(self.device).synchronize()
             step_timing["quantized_forward"] += time.perf_counter() - phase_start
@@ -493,6 +523,7 @@ def patch_gemma_calculate_mse(source: str) -> str:
 
 '''
     return source[:start] + method + source[end:]
+
 
 def patch_gemma_sparse_expert_mse(source: str) -> str:
     if "def _calculate_single_expert_mse(" in source and "return_components=False" in source:
@@ -651,64 +682,171 @@ def patch_gemma_sparse_expert_load(source: str) -> str:
     return source.replace(old, new, 1)
 
 def patch_gumbel_backward_timing(source: str) -> str:
+    """Reuse the forward Gumbel softmax and reduce scale gradients by group."""
     if "import os\n" not in source:
         source = source.replace("import torch\n", "import torch\nimport os\n", 1)
         if "import os\n" not in source:
             raise RuntimeError("Gumbel quantizer os import anchor not found")
-    if "GSQ_QUANT_BACKWARD_TIMING" in source:
-        return source
-    start = source.index("    def backward(ctx, grad_output):")
-    end = source.index("        return grad_quant_logits.float()", start)
-    method = source[start:end]
 
-    method = method.replace(
-        "    def backward(ctx, grad_output):\n",
-        "    def backward(ctx, grad_output):\n"
-        "        timing_enabled = os.environ.get(\"GSQ_STEP_TIMING\", \"0\") == \"1\"\n"
-        "        if timing_enabled:\n"
-        "            import time as _gsq_time\n"
-        "            torch.cuda.current_stream(ctx.device).synchronize()\n"
-        "            _gsq_t0 = _gsq_time.perf_counter()\n",
-        1,
+    # Pass the configured group size into the custom autograd function.
+    source = _replace_once(
+        source,
+        "        self.bits = bits\n",
+        "        self.bits = bits\n        self.groupsize = int(groupsize)\n",
+        "Gumbel quantizer group size",
     )
-    soft_anchor = "            soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)\n"
-    if soft_anchor not in method:
-        raise RuntimeError("Gumbel backward soft-output anchor not found")
-    method = method.replace(
-        soft_anchor,
-        soft_anchor
-        + "        if timing_enabled:\n"
-        + "            torch.cuda.current_stream(device).synchronize()\n"
-        + "            _gsq_rng_soft_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
-        + "            _gsq_t0 = _gsq_time.perf_counter()\n",
-        1,
+    source = _replace_once(
+        source,
+        "            self.device\n        )\n",
+        "            self.device,\n            self.groupsize\n        )\n",
+        "Gumbel autograd group-size argument",
     )
-    scale_anchor = "        grad_scales.scatter_add_(1, expand_idx, g_scale_per_col.to(scales.dtype))\n"
-    if scale_anchor not in method:
-        raise RuntimeError("Gumbel backward scale-gradient anchor not found")
-    method = method.replace(
-        scale_anchor,
-        scale_anchor
-        + "        if timing_enabled:\n"
-        + "            torch.cuda.current_stream(device).synchronize()\n"
-        + "            _gsq_scale_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
-        + "            _gsq_t0 = _gsq_time.perf_counter()\n",
-        1,
+    source = _replace_once(
+        source,
+        "    def forward(ctx, quant_logits, scales, shift_values, valid_shift_mask, idx, init, temperature, scale, device):\n",
+        "    def forward(ctx, quant_logits, scales, shift_values, valid_shift_mask, idx, init, temperature, scale, device, groupsize):\n",
+        "Gumbel autograd forward signature",
     )
-    method += (
-        "        if timing_enabled:\n"
-        "            torch.cuda.current_stream(device).synchronize()\n"
-        "            _gsq_logits_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
-        "            print(\n"
-        "                f\"[GSQ_QUANT_BACKWARD_TIMING] shape={tuple(quant_logits.shape)} \"\n"
-        "                f\"rng_soft_ms={_gsq_rng_soft_ms:.2f} \"\n"
-        "                f\"scale_grad_ms={_gsq_scale_grad_ms:.2f} \"\n"
-        "                f\"logits_grad_ms={_gsq_logits_grad_ms:.2f}\",\n"
-        "                flush=True,\n"
-        "            )\n"
+    source = _replace_once(
+        source,
+        "        ctx.device = device\n",
+        "        ctx.device = device\n        ctx.groupsize = int(groupsize)\n",
+        "Gumbel autograd group-size context",
     )
-    return source[:start] + method + source[end:]
 
+    # Save the exact forward softmax result instead of regenerating its RNG state
+    # and recomputing the same Gumbel-softmax tensor during backward.
+    if "ctx.save_for_backward(quant_logits, scales, soft_quant)" not in source:
+        source = _replace_once(
+            source,
+            "        ctx.save_for_backward(quant_logits, scales)\n",
+            "",
+            "Gumbel forward saved tensors",
+        )
+        source = source.replace(
+            "        ctx.cuda_fwd_rng_state = torch.cuda.get_rng_state(device=device)\n",
+            "",
+            1,
+        )
+        source = _replace_once(
+            source,
+            "        soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)\n",
+            "        soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)\n"
+            "        ctx.save_for_backward(quant_logits, scales, soft_quant)\n",
+            "Gumbel forward softmax cache",
+        )
+
+    source = _replace_once(
+        source,
+        "        quant_logits, scales = ctx.saved_tensors\n",
+        "        quant_logits, scales, soft_quant = ctx.saved_tensors\n",
+        "Gumbel backward saved tensors",
+    )
+
+    old_recompute = """        with torch.random.fork_rng(devices=[device]):
+            torch.cuda.set_rng_state(ctx.cuda_fwd_rng_state, device=device)
+            eps = 1e-8
+            masked_logits = quant_logits.masked_fill(~valid_shift_mask, -1e9)
+            u = torch.rand_like(masked_logits)
+            noise = -torch.log(-torch.log(u + eps) + eps)
+            soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)
+            soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)
+"""
+    source = _replace_once(
+        source,
+        old_recompute,
+        "        soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)\n",
+        "Gumbel backward softmax recomputation",
+    )
+
+    old_scale_grad = """        grad_scales = torch.zeros_like(scales)
+        expand_idx = idx.unsqueeze(0).expand_as(g_scale_per_col)
+        grad_scales.scatter_add_(1, expand_idx, g_scale_per_col.to(scales.dtype))
+"""
+    new_scale_grad = """        if g_scale_per_col.shape[1] == scales.shape[1] * ctx.groupsize:
+            grad_scales = (
+                g_scale_per_col.to(scales.dtype)
+                .reshape(scales.shape[0], scales.shape[1], ctx.groupsize)
+                .sum(dim=-1)
+            )
+        else:
+            grad_scales = torch.zeros_like(scales)
+            expand_idx = idx.unsqueeze(0).expand_as(g_scale_per_col)
+            grad_scales.scatter_add_(
+                1, expand_idx, g_scale_per_col.to(scales.dtype)
+            )
+"""
+    source = _replace_once(
+        source,
+        old_scale_grad,
+        new_scale_grad,
+        "Gumbel grouped scale-gradient reduction",
+    )
+
+    if "GSQ_QUANT_BACKWARD_TIMING" not in source:
+        start = source.index("    def backward(ctx, grad_output):")
+        end_marker = "        return grad_quant_logits.float(), grad_scales, None, None, None, None, None, None, None, None"
+        end = source.index(end_marker, start)
+        method = source[start:end]
+
+        method = method.replace(
+            "    def backward(ctx, grad_output):\n",
+            "    def backward(ctx, grad_output):\n"
+            "        timing_enabled = os.environ.get(\"GSQ_STEP_TIMING\", \"0\") == \"1\"\n"
+            "        if timing_enabled:\n"
+            "            import time as _gsq_time\n"
+            "            torch.cuda.current_stream(ctx.device).synchronize()\n"
+            "            _gsq_t0 = _gsq_time.perf_counter()\n",
+            1,
+        )
+        soft_anchor = (
+            "        soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)\n"
+        )
+        if soft_anchor not in method:
+            raise RuntimeError("Gumbel backward cached-soft-output anchor not found")
+        method = method.replace(
+            soft_anchor,
+            soft_anchor
+            + "        if timing_enabled:\n"
+            + "            torch.cuda.current_stream(device).synchronize()\n"
+            + "            _gsq_soft_output_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+            + "            _gsq_t0 = _gsq_time.perf_counter()\n",
+            1,
+        )
+        scale_anchor = "        g_soft_output = grad_output * scale_per_col\n"
+        if scale_anchor not in method:
+            raise RuntimeError("Gumbel grouped scale-gradient timing anchor not found")
+        method = method.replace(
+            scale_anchor,
+            "        if timing_enabled:\n"
+            "            torch.cuda.current_stream(device).synchronize()\n"
+            "            _gsq_scale_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+            "            _gsq_t0 = _gsq_time.perf_counter()\n"
+            + scale_anchor,
+            1,
+        )
+        method += (
+            "        if timing_enabled:\n"
+            "            torch.cuda.current_stream(device).synchronize()\n"
+            "            _gsq_logits_grad_ms = (_gsq_time.perf_counter() - _gsq_t0) * 1000.0\n"
+            "            print(\n"
+            "                f\"[GSQ_QUANT_BACKWARD_TIMING] shape={tuple(quant_logits.shape)} \"\n"
+            "                f\"saved_soft_output_ms={_gsq_soft_output_ms:.2f} \"\n"
+            "                f\"scale_grad_ms={_gsq_scale_grad_ms:.2f} \"\n"
+            "                f\"logits_grad_ms={_gsq_logits_grad_ms:.2f}\",\n"
+            "                flush=True,\n"
+            "            )\n"
+        )
+        source = source[:start] + method + source[end:]
+
+    # The custom backward now receives one extra, non-differentiable argument.
+    source = _replace_once(
+        source,
+        "        return grad_quant_logits.float(), grad_scales, None, None, None, None, None, None, None\n",
+        "        return grad_quant_logits.float(), grad_scales, None, None, None, None, None, None, None, None\n",
+        "Gumbel backward return arity",
+    )
+    return source
 def patch_rco_search_deltas(source: str) -> str:
     replacements = (
         (
