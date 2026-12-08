@@ -854,6 +854,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             return now
 
         def report(active_experts, token_counts):
+            nonlocal explicit_syncs
             if not timing_enabled:
                 return
             if residual.is_cuda:
@@ -902,6 +903,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         token_counts = []
 
         for expert_id_tensor in unique_experts:
+            phase_started = time.perf_counter() if timing_enabled else None
             expert_id = int(expert_id_tensor.item())
             if timing_enabled:
                 scalar_syncs += 1
