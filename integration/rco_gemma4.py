@@ -1710,6 +1710,15 @@ class Gemma4Quantizer(UpstreamQuantizer):
                 )
             ),
             "gsq_run_id": os.environ.get("RCO_GSQ_RUN_ID"),
+            "gsq_inline": (
+                {
+                    "run_id": os.environ.get("RCO_GSQ_RUN_ID"),
+                    "checkpoint_dir": os.environ.get("GSQ_RUN_DIR"),
+                    "layerwise": True,
+                }
+                if os.environ.get("RCO_INLINE_GSQ", "0") == "1"
+                else None
+            ),
             "model": getattr(self.model.config, "_name_or_path", None),
             "started_at_utc": started_at.isoformat(),
             "completed_at_utc": completed_at.isoformat(),
