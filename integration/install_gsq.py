@@ -551,17 +551,7 @@ def patch_gsq_main_progress(source: str) -> str:
         if count != 1:
             raise SystemExit("Could not locate the upstream throughput report call.")
 
-    # Checkpoint writes run during layer activation propagation. Mark a layer resumable
-    # only after the writer has atomically committed every queued shard.
-    progress_block = '''                if GLOBAL_RANK == 0:
-                    report_pipeline("Writing progress.json (resume state)")
-                    save_progress(config.training.checkpoint_dir, layer_idx,
-                                  run_id=run_id, wandb_run_id=wandb_run_id)
-'''
-    if progress_block not in source:
-        raise SystemExit("Could not locate the upstream progress.json write block.")
-    source = source.replace(progress_block, "", 1)
-
+    # Move the resume marker after the checkpoint writer has committed the current layer.
     gpt_activation_anchor = "            model.get_layer_activations(gpt_all)"
     progress_after_gpt = '''            model.get_layer_activations(gpt_all)
 
@@ -579,6 +569,21 @@ def patch_gsq_main_progress(source: str) -> str:
                 model.rco_process_layer(layer_idx)
 '''
     if progress_after_gpt not in source:
+        progress_block = '''                if GLOBAL_RANK == 0:
+                    report_pipeline("Writing progress.json (resume state)")
+                    save_progress(config.training.checkpoint_dir, layer_idx,
+                                  run_id=run_id, wandb_run_id=wandb_run_id)
+'''
+        if progress_block in source:
+            source = source.replace(progress_block, "", 1)
+        else:
+            progress_save_pattern = re.compile(
+                r"(?m)^[ \t]*save_progress\\(config\\.training\\.checkpoint_dir,\\s*layer_idx,\\n"
+                r"[ \t]*run_id=run_id,\\s*wandb_run_id=wandb_run_id\\)\\n"
+            )
+            source, count = progress_save_pattern.subn("", source, count=1)
+            if count != 1:
+                raise SystemExit("Could not locate the upstream progress.json write call.")
         if gpt_activation_anchor not in source:
             raise SystemExit("Could not locate the GPTQ activation refresh boundary.")
         source = source.replace(gpt_activation_anchor, progress_after_gpt, 1)
