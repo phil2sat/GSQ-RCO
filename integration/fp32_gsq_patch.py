@@ -897,7 +897,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         token_counts = []
         if (
             os.environ.get("GSQ_CPU_ROUTE_GROUPING", "1") == "1"
-            and getattr(self, "_gsq_cpu_route_grouping_active", False)
+            and getattr(self, "_gsq_run_grouping_active", False)
         ):
             expert_ids_host = expert_ids.detach().to(
                 device="cpu", dtype=torch.int64
@@ -940,7 +940,12 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
 
-        grouped_expert_gemm = os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1") == "1"
+        # PROTECTED: grouped GEMM is a training-run optimization only.
+        # Never route layer setup, calibration, or GPTQ/Hessian initialization through this path.
+        grouped_expert_gemm = (
+            os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1") == "1"
+            and getattr(self, "_gsq_run_grouping_active", False)
+        )
         if grouped_expert_gemm:
             # Bucket experts by the next power-of-two token capacity.
             buckets = {}
