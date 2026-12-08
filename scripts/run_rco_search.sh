@@ -9,7 +9,8 @@ MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL")}"
 MODEL_FOR_SEARCH="${RCO_INPUT_MODEL:-$MODEL}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
-LAYER_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/4bit"
+CALIBRATION_BITWIDTH="${RCO_CALIBRATION_BITWIDTH:-4}"
+LAYER_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/${CALIBRATION_BITWIDTH}bit"
 OUTPUT_DIR="${RCO_SEARCH_DIR:-/server/models/gemma4-gsq-rco/rco-search}"
 OFFLOAD_DIR="${RCO_SEARCH_OFFLOAD_DIR:-/models/gemma4-gsq-rco/rco-search-offload}"
 
@@ -41,7 +42,7 @@ python "$ROOT/integration/install_rco.py" \
 exec python "$ROOT/integration/run_rco.py" --rco-root "$ROOT/vendor/RCO" search \
   --model "$MODEL_FOR_SEARCH" \
   --layer-dir "$LAYER_DIR" \
-  --bitwidths 3,4,5,8 \
+  --bitwidths "${RCO_BITWIDTHS:-3,4,5,8}" \
   --target-avg-bits "${RCO_TARGET_AVG_BITS:-4.5}" \
   --objective kl \
   --n-steps "${RCO_SEARCH_STEPS:-100}" \
