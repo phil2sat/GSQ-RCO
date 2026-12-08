@@ -221,7 +221,7 @@ class PipelineContractTests(unittest.TestCase):
             captured["kwargs"] = kwargs
             return {"decoder_layers": kwargs["num_layers"], "gsq_run_id": "test-run"}
 
-        namespace["build_full_overlay"] = fake_build_full_overlay
+        namespace["main"].__globals__["build_full_overlay"] = fake_build_full_overlay
         with patch.object(sys, "argv", ["gsq_rco_bridge.py", *cli_args]):
             self.assertEqual(namespace["main"](), 0)
 
