@@ -194,6 +194,7 @@ class PipelineContractTests(unittest.TestCase):
         compressed_stub = types.ModuleType("compressed_tensors")
         compressed_stub.PackedQuantizationCompressor = object
         safetensors_stub = types.ModuleType("safetensors")
+        safetensors_stub.__path__ = []
         safetensors_torch_stub = types.ModuleType("safetensors.torch")
         safetensors_stub.safe_open = object()
         safetensors_stub.torch = safetensors_torch_stub
