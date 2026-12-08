@@ -353,25 +353,25 @@ The current instrumentation reports grouping as one combined host-time phase. It
 
 The Gumbel training loop uses a dedicated training batch size, separate from the model-input, calibration, and GPTQ batch sizes. The default is four samples per optimizer update:
 
-- `GSQ_TRAIN_BATCH_SIZE=4`: combine four training samples into one optimizer batch.
-- `GSQ_TRAIN_MICROBATCH_SIZE=4`: execute all four samples in one forward/backward pass.
-- `GSQ_TRAIN_GPU_CACHE_FRACTION=0.25`: keep the first quarter of training inputs resident on the GPU for reuse across experts.
-- `GSQ_TRAIN_GPU_CACHE_GB=1.0`: cap the resident input cache at 1 GiB.
-- `GSQ_TRAIN_PREFETCH_BATCHES=4`: stage the remaining inputs in four-batch chunks through a separate transfer stream.
+- `GSQ_TRAIN_BATCH_SIZE=8`: combine eight training samples into one optimizer batch.
+- `GSQ_TRAIN_MICROBATCH_SIZE=8`: execute all eight samples in one forward/backward pass.
+- `GSQ_TRAIN_GPU_CACHE_FRACTION=1.0`: keep all training inputs resident on the GPU for reuse across experts.
+- `GSQ_TRAIN_GPU_CACHE_GB=4.0`: cap the resident input cache at 4 GiB.
+- `GSQ_TRAIN_PREFETCH_BATCHES=4`: retain four-batch asynchronous prefetch as the fallback when the full input set exceeds the configured cache cap.
 
 The batching and input staging are applied only by `QuantizationTrainer.train_layer()`. They do not change the calibration collection, GPTQ/Hessian initialization, or the model's configured calibration batch size.
 
-**Training semantics change:** four samples contribute to each optimizer update. With 512 training samples this changes the epoch from 512 single-sample updates to 128 four-sample updates. The learning-rate and temperature schedules use the resulting update count. Therefore, this is a throughput optimization with a changed effective optimizer batch, not a numerically identical replacement for batch size one. Re-evaluate quantization quality on the target model before using the resulting checkpoint as a production artifact.
+**Training semantics change:** eight samples contribute to each optimizer update. With 512 training samples this changes the epoch to 64 eight-sample updates. The learning-rate and temperature schedules use the resulting update count. This is a throughput optimization with a changed effective optimizer batch, not a numerically identical replacement for batch size one. Re-evaluate quantization quality on the target model before using the resulting checkpoint as a production artifact. The 4-GiB input-cache cap is a maximum, not a guaranteed allocation; the actual resident amount is printed by `[GSQ_BATCH_PREFETCH]`.
 
 The training log prints `[GSQ_TRAIN_BATCHING]` with the active optimizer batch, GPU microbatch, and update count, and `[GSQ_BATCH_PREFETCH]` with the number and fraction of GPU-resident batches. The progress rate is reported in samples per second so it remains comparable when the optimizer batch changes.
 
 Override the defaults for an A/B run:
 
 ```bash
-GSQ_TRAIN_BATCH_SIZE=4 \
-GSQ_TRAIN_MICROBATCH_SIZE=4 \
-GSQ_TRAIN_GPU_CACHE_FRACTION=0.25 \
-GSQ_TRAIN_GPU_CACHE_GB=1.0 \
+GSQ_TRAIN_BATCH_SIZE=8 \
+GSQ_TRAIN_MICROBATCH_SIZE=8 \
+GSQ_TRAIN_GPU_CACHE_FRACTION=1.0 \
+GSQ_TRAIN_GPU_CACHE_GB=4.0 \
 GSQ_TRAIN_PREFETCH_BATCHES=4 \
 bash scripts/run_gsq.sh
 ```
