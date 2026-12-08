@@ -378,6 +378,19 @@ bash scripts/run_gsq.sh
 
 This path has passed source-level regression tests. Target-hardware throughput and quality measurements on the WX 9100 are still required; source tests do not establish a GPU speedup.
 
+### Asynchronous checkpoint staging
+
+The GSQ checkpoint path applies each quantized projection to the live layer immediately, then copies an immutable snapshot from VRAM into pinned host RAM on a dedicated CUDA/HIP transfer stream. A background CPU worker waits for the transfer event, compresses the CPU snapshot, and writes the Safetensors shard using a temporary file followed by atomic replacement.
+
+- The writer queue contains CPU snapshots, not references to live GPU tensors.
+- The default pinned-RAM staging budget is 8 GiB. Set `GSQ_ASYNC_SAVE_MAX_GIB` to change this limit.
+- The queue is not bounded by a fixed task count. Backpressure is applied only when the configured RAM staging budget is exhausted.
+- `load_from_disc()` skips prefixes already applied to the live layer, so layer activation propagation does not wait for the corresponding shard files.
+- The save barrier runs after train, validation, and GPTQ activation propagation. `progress.json` is updated only after all queued shards have been atomically committed, preserving safe layer-boundary resume behavior.
+- `[GSQ_ASYNC_SAVE]` reports staging bytes, pending RAM, D2H event wait, CPU compression time, disk-write time, and final flush status.
+
+Checkpoint serialization and storage are still required work. This design overlaps that work with expert training and layer activation propagation; it does not make the storage device faster. If the writer cannot drain snapshots within the RAM budget, the log reports `status=ram_backpressure`. Do not raise the RAM budget without checking available host memory and swap.
+
 ### Correctness qualification
 
 A hardware-only BF16 equivalence test was added at `tests/test_grouped_expert_equivalence.py`. It compares the production `_expert_moe` method with grouped GEMM enabled and with the original per-expert fallback.
