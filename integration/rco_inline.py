@@ -18,6 +18,10 @@ class RCOInlineRunner:
 
     def __init__(self, wrapper: Any, run_id: str) -> None:
         self.wrapper = wrapper
+        if int(getattr(wrapper, "world_size", 1)) != 1:
+            raise RuntimeError("Inline RCO currently requires the single-process GSQ runtime.")
+        if os.environ.get("RCO_EXPERTS_ONLY", "0") != "1":
+            raise RuntimeError("Inline RCO requires RCO_EXPERTS_ONLY=1.")
         self.model = wrapper.model
         self.run_id = str(run_id)
         self.root = Path(os.environ.get("GSQ_RCO_ROOT", "")).expanduser().resolve()
