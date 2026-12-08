@@ -221,10 +221,33 @@ if mode == "GSQ_RCO":
         raise SystemExit(f"Unsupported GSQ/RCO input mode: {input_mode!r}")
 PY
 
-  echo "[AUDIT RCO] database=$database layers=$NUM_LAYERS"
+  mapfile -t EXPERT_LAYERS < <(python - "$rtn_report" "$NUM_LAYERS" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+layer_count = int(sys.argv[2])
+layers = report.get("run_scope", {}).get("expert_layers")
+if layers is None:
+    layers = list(range(layer_count))
+normalized = sorted({int(layer) for layer in layers})
+if any(layer < 0 or layer >= layer_count for layer in normalized):
+    raise SystemExit(f"RCO report contains invalid expert layer indices: {normalized}")
+for layer in normalized:
+    print(layer)
+PY
+)
+  if (("${#EXPERT_LAYERS[@]}" == 0)); then
+    echo "RCO report contains no expert-bearing decoder layers." >&2
+    return 2
+  fi
+
+  local expert_layer_count=${#EXPERT_LAYERS[@]}
+  echo "[AUDIT RCO] database=$database expert_layers=$expert_layer_count replay_layers=$NUM_LAYERS"
   local started=$SECONDS
   local layer report
-  for ((layer=0; layer<NUM_LAYERS; layer++)); do
+  for layer in "${EXPERT_LAYERS[@]}"; do
     report="$database/audit/layer-$(printf '%03d' "$layer").json"
     printf '[AUDIT RCO] layer=%d/%d START\n' "$((layer + 1))" "$NUM_LAYERS"
     python "$ROOT/scripts/audit_rco_layer.py" \
@@ -232,11 +255,11 @@ PY
       --experts 128 --group-size "$group_size" --bitwidths "${bitwidths[@]}" --audit-output "$report"
 
     local elapsed=$((SECONDS - started))
-    local completed=$((layer + 1))
+    local completed=$((++AUDITED_EXPERT_LAYERS))
     local average=$((elapsed / completed))
-    local remaining=$((average * (NUM_LAYERS - completed)))
+    local remaining=$((average * (expert_layer_count - completed)))
     printf '[AUDIT RCO] %d/%d PASS | elapsed=%02d:%02d:%02d ETA~%02d:%02d:%02d\n' \
-      "$completed" "$NUM_LAYERS" \
+      "$completed" "$expert_layer_count" \
       "$((elapsed / 3600))" "$(((elapsed % 3600) / 60))" "$((elapsed % 60))" \
       "$((remaining / 3600))" "$(((remaining % 3600) / 60))" "$((remaining % 60))"
   done
