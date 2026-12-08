@@ -349,6 +349,35 @@ The CPU path was tested on the target device, but it did **not** show a measurab
 
 The current instrumentation reports grouping as one combined host-time phase. It does not yet isolate the device-to-host copy, Python sorting, and host-to-device route-order construction. Do not infer the cost of any one of those sub-operations from `grouping_host_ms`.
 
+### Gumbel training batch and input prefetch
+
+The Gumbel training loop uses a dedicated training batch size, separate from the model-input, calibration, and GPTQ batch sizes. The default is four samples per optimizer update:
+
+- `GSQ_TRAIN_BATCH_SIZE=4`: combine four training samples into one optimizer batch.
+- `GSQ_TRAIN_MICROBATCH_SIZE=4`: execute all four samples in one forward/backward pass.
+- `GSQ_TRAIN_GPU_CACHE_FRACTION=0.25`: keep the first quarter of training inputs resident on the GPU for reuse across experts.
+- `GSQ_TRAIN_GPU_CACHE_GB=1.0`: cap the resident input cache at 1 GiB.
+- `GSQ_TRAIN_PREFETCH_BATCHES=4`: stage the remaining inputs in four-batch chunks through a separate transfer stream.
+
+The batching and input staging are applied only by `QuantizationTrainer.train_layer()`. They do not change the calibration collection, GPTQ/Hessian initialization, or the model's configured calibration batch size.
+
+**Training semantics change:** four samples contribute to each optimizer update. With 512 training samples this changes the epoch from 512 single-sample updates to 128 four-sample updates. The learning-rate and temperature schedules use the resulting update count. Therefore, this is a throughput optimization with a changed effective optimizer batch, not a numerically identical replacement for batch size one. Re-evaluate quantization quality on the target model before using the resulting checkpoint as a production artifact.
+
+The training log prints `[GSQ_TRAIN_BATCHING]` with the active optimizer batch, GPU microbatch, and update count, and `[GSQ_BATCH_PREFETCH]` with the number and fraction of GPU-resident batches. The progress rate is reported in samples per second so it remains comparable when the optimizer batch changes.
+
+Override the defaults for an A/B run:
+
+```bash
+GSQ_TRAIN_BATCH_SIZE=4 \
+GSQ_TRAIN_MICROBATCH_SIZE=4 \
+GSQ_TRAIN_GPU_CACHE_FRACTION=0.25 \
+GSQ_TRAIN_GPU_CACHE_GB=1.0 \
+GSQ_TRAIN_PREFETCH_BATCHES=4 \
+bash scripts/run_gsq.sh
+```
+
+This path has passed source-level regression tests. Target-hardware throughput and quality measurements on the WX 9100 are still required; source tests do not establish a GPU speedup.
+
 ### Correctness qualification
 
 A hardware-only BF16 equivalence test was added at `tests/test_grouped_expert_equivalence.py`. It compares the production `_expert_moe` method with grouped GEMM enabled and with the original per-expert fallback.
