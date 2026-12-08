@@ -176,6 +176,17 @@ class RCOInlineRunner:
         self.quantizer._rco_experts_completed = 0
         self.quantizer._rco_experts_started = time.perf_counter()
         rco_blocks = self.quantizer._get_submodule(self.quantizer.block_modules)
+        if len(rco_blocks) != int(self.wrapper.num_layers):
+            raise RuntimeError(
+                "Resolved RCO text-model path does not match the GSQ decoder layout: "
+                f"path={self.language_model_path or '<root>'!r} "
+                f"rco_layers={len(rco_blocks)} gsq_layers={self.wrapper.num_layers}."
+            )
+        print(
+            f"[RCO INLINE] model_path={self.language_model_path or '<root>'} "
+            f"block_modules={self.quantizer.block_modules} layers={len(rco_blocks)}",
+            flush=True,
+        )
         self.quantizer._rco_expert_layers = [
             index
             for index, layer in enumerate(rco_blocks)
