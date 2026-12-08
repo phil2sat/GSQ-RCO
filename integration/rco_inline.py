@@ -44,6 +44,14 @@ class _RCOModelView(nn.Module):
         """Delegate full-model forwards to the original GSQ model."""
         return self._gsq_model(*args, **kwargs)
 
+    @property
+    def dtype(self) -> torch.dtype:
+        """Expose the dtype expected by RCO without copying model parameters."""
+        try:
+            return next(self.parameters()).dtype
+        except StopIteration:
+            return torch.get_default_dtype()
+
     def tie_weights(self) -> None:
         """Delegate weight tying to the original GSQ model when requested."""
         tie_weights = getattr(self._gsq_model, "tie_weights", None)
