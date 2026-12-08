@@ -1498,7 +1498,7 @@ def patch_gsq_training_batching(source: str) -> str:
     new_batch = '''        data_batch_size = max(
             1, self.config.data.batch_size // max(1, self.world_size)
         )
-        training_batch_size = int(os.environ.get("GSQ_TRAIN_BATCH_SIZE", "4"))
+        training_batch_size = int(os.environ.get("GSQ_TRAIN_BATCH_SIZE", "8"))
         if training_batch_size < 1:
             raise ValueError("GSQ_TRAIN_BATCH_SIZE must be a positive integer")
         batch_size = min(num_samples, max(data_batch_size, training_batch_size))
@@ -1514,7 +1514,7 @@ def patch_gsq_training_batching(source: str) -> str:
 
     old_micro = "        micro = max(1, self.config.training.device_microbatch_size)\n"
     new_micro = '''        requested_microbatch = int(
-            os.environ.get("GSQ_TRAIN_MICROBATCH_SIZE", "4")
+            os.environ.get("GSQ_TRAIN_MICROBATCH_SIZE", "8")
         )
         if requested_microbatch < 1:
             raise ValueError("GSQ_TRAIN_MICROBATCH_SIZE must be a positive integer")
@@ -1556,11 +1556,11 @@ def patch_gsq_batch_prefetch(source: str) -> str:
             return
 
         permutation = torch.randperm(num_batches).tolist()
-        fraction = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_FRACTION", "0.25"))
+        fraction = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_FRACTION", "1.0"))
         if not 0.0 <= fraction <= 1.0:
             raise ValueError("GSQ_TRAIN_GPU_CACHE_FRACTION must be between 0 and 1")
 
-        cache_limit_gib = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_GB", "1.0"))
+        cache_limit_gib = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_GB", "4.0"))
         if cache_limit_gib < 0:
             raise ValueError("GSQ_TRAIN_GPU_CACHE_GB must not be negative")
         bytes_per_batch = batch_size * x[0].numel() * x.element_size()
