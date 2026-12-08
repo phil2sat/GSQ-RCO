@@ -281,14 +281,18 @@ def patch_step_timing_trainer(source: str) -> str:
                 torch.cuda.current_stream(self.device).synchronize()
                 timings["quantizer_forward"] += time.perf_counter() - phase_start
 
-            cache_storage = micro_batch.untyped_storage()
-            self.model._gsq_active_batch_key = (
-                str(micro_batch.device),
-                int(cache_storage.data_ptr()),
-                int(micro_batch.storage_offset()),
-                tuple(micro_batch.shape),
-                str(micro_batch.dtype),
-            )
+            owns_batch_key = getattr(
+                self.model, "_gsq_active_batch_key", None
+            ) is None
+            if owns_batch_key:
+                cache_storage = micro_batch.untyped_storage()
+                self.model._gsq_active_batch_key = (
+                    str(micro_batch.device),
+                    int(cache_storage.data_ptr()),
+                    int(micro_batch.storage_offset()),
+                    tuple(micro_batch.shape),
+                    str(micro_batch.dtype),
+                )
             try:
                 soft_loss = self.model.calculate_mse(
                     micro_batch.to(self.device),
@@ -298,7 +302,8 @@ def patch_step_timing_trainer(source: str) -> str:
                     step_timing=timings,
                 )
             finally:
-                self.model._gsq_active_batch_key = None
+                if owns_batch_key:
+                    self.model._gsq_active_batch_key = None
             total_loss += soft_loss / accumulation_steps
 
         if timings is not None:
@@ -813,7 +818,7 @@ def patch_gemma_reference_timing(source: str) -> str:
             size = sum(t.numel() * t.element_size() for t in tensors)
             limit = int(float(os.environ.get("GSQ_REFERENCE_CACHE_GB", "8")) * (1024 ** 3))
             if self._reference_cache_bytes + size <= limit:
-                self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)
+                self._reference_cache[key] = tuple(t.detach() for t in tensors)
                 self._reference_cache_bytes += size
                 phase_started = mark("cache_store", phase_started)
             elif not self._reference_cache_full_warned:
@@ -822,7 +827,7 @@ def patch_gemma_reference_timing(source: str) -> str:
                     "[GSQ] reference cache full "
                     f"({self._reference_cache_bytes / 1024 ** 3:.2f} GiB); remaining "
                     "samples are recomputed each step. Raise GSQ_REFERENCE_CACHE_GB "
-                    "if host RAM allows.",
+                    "only when sufficient GPU VRAM is available.",
                     flush=True,
                 )
                 phase_started = mark("cache_store", phase_started)
@@ -1272,6 +1277,236 @@ def patch_rco_search_deltas(source: str) -> str:
     return source
 
 
+
+
+def patch_gsq_batch_prefetch(source: str) -> str:
+    """Stage one quarter of training batches on the GPU and prefetch four-batch chunks."""
+    start = source.index("    def get_random_batch_indices(")
+    end = source.index("    def average_grads(", start)
+    current = source[start:end]
+    if "[GSQ_BATCH_PREFETCH]" in current:
+        return source
+
+    method = '''    def get_random_batch_indices(self, x, num_samples, batch_size):
+        import os
+
+        num_batches = num_samples // batch_size
+        if num_batches <= 0:
+            return
+
+        permutation = torch.randperm(num_batches).tolist()
+        fraction = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_FRACTION", "0.25"))
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError("GSQ_TRAIN_GPU_CACHE_FRACTION must be between 0 and 1")
+
+        cache_limit_gib = float(os.environ.get("GSQ_TRAIN_GPU_CACHE_GB", "1.0"))
+        if cache_limit_gib < 0:
+            raise ValueError("GSQ_TRAIN_GPU_CACHE_GB must not be negative")
+        bytes_per_batch = batch_size * x[0].numel() * x.element_size()
+        memory_limited_batches = (
+            int(cache_limit_gib * (1024 ** 3) // bytes_per_batch)
+            if bytes_per_batch
+            else 0
+        )
+        prepared_batches = min(
+            int(num_batches * fraction),
+            memory_limited_batches,
+        )
+        if fraction > 0 and num_batches and memory_limited_batches > 0:
+            prepared_batches = max(1, prepared_batches)
+        prepared_batches = min(num_batches, prepared_batches)
+
+        device = torch.device(self.device)
+        source_storage = int(x.untyped_storage().data_ptr())
+        cache_key = (
+            int(getattr(self.model, "current_layer_idx", -1)),
+            source_storage,
+            tuple(x.shape),
+            str(x.dtype),
+            str(device),
+            int(batch_size),
+            int(prepared_batches),
+        )
+
+        gpu_cache = None
+        if torch.cuda.is_available() and device.type == "cuda":
+            cache_entry = getattr(
+                self.model, "_gsq_train_input_prefetch_cache", None
+            )
+            if cache_entry is None or cache_entry["key"] != cache_key:
+                cached_samples = prepared_batches * batch_size
+                gpu_cache = (
+                    x[:cached_samples].to(device)
+                    if cached_samples
+                    else None
+                )
+                cache_entry = {
+                    "key": cache_key,
+                    "tensor": gpu_cache,
+                    "bytes": cached_samples * x[0].numel() * x.element_size(),
+                }
+                self.model._gsq_train_input_prefetch_cache = cache_entry
+                if self.global_rank == 0:
+                    print(
+                        "[GSQ_BATCH_PREFETCH] "
+                        f"layer={getattr(self.model, 'current_layer_idx', -1)} "
+                        f"batches={num_batches} "
+                        f"gpu_resident={prepared_batches} "
+                        f"fraction={prepared_batches / num_batches:.3f} "
+                        f"gpu_cache_gib={cache_entry['bytes'] / (1024 ** 3):.3f} "
+                        f"async_chunk=4",
+                        flush=True,
+                    )
+            else:
+                gpu_cache = cache_entry["tensor"]
+
+        if not torch.cuda.is_available() or device.type != "cuda":
+            for batch_index in permutation:
+                batch = x[
+                    batch_index * batch_size:(batch_index + 1) * batch_size
+                ]
+                self.model._gsq_active_batch_key = (
+                    "gsq_train_batch",
+                    source_storage,
+                    int(batch_index),
+                    tuple(x.shape[1:]),
+                    str(x.dtype),
+                )
+                try:
+                    yield batch
+                finally:
+                    self.model._gsq_active_batch_key = None
+            return
+
+        cached_ids = [
+            batch_index for batch_index in permutation
+            if batch_index < prepared_batches
+        ]
+        for batch_index in cached_ids:
+            start_index = batch_index * batch_size
+            batch = gpu_cache[start_index:start_index + batch_size]
+            self.model._gsq_active_batch_key = (
+                "gsq_train_batch",
+                source_storage,
+                int(batch_index),
+                tuple(x.shape[1:]),
+                str(x.dtype),
+            )
+            try:
+                yield batch
+            finally:
+                self.model._gsq_active_batch_key = None
+
+        remaining_ids = [
+            batch_index for batch_index in permutation
+            if batch_index >= prepared_batches
+        ]
+        if not remaining_ids:
+            return
+
+        chunk_size = max(
+            1, int(os.environ.get("GSQ_TRAIN_PREFETCH_BATCHES", "4"))
+        )
+        chunks = [
+            remaining_ids[index:index + chunk_size]
+            for index in range(0, len(remaining_ids), chunk_size)
+        ]
+        sample_shape = tuple(x.shape[1:])
+        slot_shape = (chunk_size * batch_size, *sample_shape)
+        host_slots = [
+            torch.empty(slot_shape, dtype=x.dtype, pin_memory=True)
+            for _ in range(2)
+        ]
+        device_slots = [
+            torch.empty(slot_shape, dtype=x.dtype, device=device)
+            for _ in range(2)
+        ]
+        copy_stream = torch.cuda.Stream(device=device)
+        copy_events = [None, None]
+        last_use_events = [None, None]
+
+        def prepare_chunk(chunk_ids, slot):
+            previous_copy = copy_events[slot]
+            if previous_copy is not None:
+                # The earlier DMA is complete before its pinned source is reused.
+                previous_copy.synchronize()
+
+            sample_indices = [
+                batch_index * batch_size + offset
+                for batch_index in chunk_ids
+                for offset in range(batch_size)
+            ]
+            index_tensor = torch.tensor(sample_indices, dtype=torch.long)
+            gathered = x.index_select(0, index_tensor)
+            valid_samples = len(sample_indices)
+            host_slots[slot][:valid_samples].copy_(gathered)
+            del gathered, index_tensor
+
+            with torch.cuda.stream(copy_stream):
+                previous_use = last_use_events[slot]
+                if previous_use is not None:
+                    copy_stream.wait_event(previous_use)
+                device_slots[slot][:valid_samples].copy_(
+                    host_slots[slot][:valid_samples],
+                    non_blocking=True,
+                )
+                event = torch.cuda.Event()
+                event.record(copy_stream)
+            copy_events[slot] = event
+
+        prepare_chunk(chunks[0], 0)
+        if len(chunks) > 1:
+            prepare_chunk(chunks[1], 1)
+
+        current_stream = torch.cuda.current_stream(device)
+        remaining_position = 0
+        active_chunk = -1
+        active_slot = 0
+
+        for batch_index in permutation:
+            if batch_index < prepared_batches:
+                continue
+
+            chunk_index = remaining_position // chunk_size
+            slot = chunk_index % 2
+            if chunk_index != active_chunk:
+                active_chunk = chunk_index
+                active_slot = slot
+                current_stream.wait_event(copy_events[slot])
+
+            local_index = remaining_position % chunk_size
+            start_index = local_index * batch_size
+            end_index = start_index + batch_size
+            batch = device_slots[slot][start_index:end_index]
+            batch.record_stream(current_stream)
+
+            self.model._gsq_active_batch_key = (
+                "gsq_train_batch",
+                source_storage,
+                int(batch_index),
+                tuple(x.shape[1:]),
+                str(x.dtype),
+            )
+            try:
+                yield batch
+            finally:
+                self.model._gsq_active_batch_key = None
+
+            remaining_position += 1
+            if remaining_position % chunk_size == 0:
+                completed_use = torch.cuda.Event()
+                completed_use.record(current_stream)
+                last_use_events[slot] = completed_use
+                next_chunk = chunk_index + 2
+                if next_chunk < len(chunks):
+                    prepare_chunk(chunks[next_chunk], slot)
+
+        self.model._gsq_active_batch_key = None
+
+'''
+    return source[:start] + method + source[end:]
+
+
 def apply_fp32_runtime(gsq_root: Path) -> None:
     root = Path(gsq_root)
     targets = (
@@ -1282,6 +1517,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
         (root / "src" / "models" / "base.py", patch_step_timing_base),
         (root / "src" / "moe" / "router_cache.py", patch_router_cache),
         (root / "src" / "trainer.py", patch_step_timing_trainer),
+        (root / "src" / "trainer.py", patch_gsq_batch_prefetch),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_adapter),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_calculate_mse),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_mse),
