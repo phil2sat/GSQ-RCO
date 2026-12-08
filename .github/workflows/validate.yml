@@ -23,6 +23,8 @@ jobs:
           done
       - name: Validate GSQ runtime patches and live progress
         run: python -m unittest discover -s tests -p 'test_install_gsq.py'
+      - name: Validate GSQ performance optimizations
+        run: python -m unittest discover -s tests -p 'test_gsq_perf_optimizations.py' -v
       - name: Validate GSQ dtype runtime selection
         run: python -m unittest discover -s tests -p 'test_gsq_dtype.py'
       - name: Validate architecture-weighted GSQ ETA
