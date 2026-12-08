@@ -62,6 +62,7 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("total_wall_ms", method)
         self.assertIn("_host_ms", method)
         self.assertIn("GSQ_CPU_ROUTE_GROUPING", method)
+        self.assertIn('os.environ.get("GSQ_CPU_ROUTE_GROUPING", "0")', method)
         self.assertIn("expert_ids.detach().to(", method)
         self.assertIn("route_order_host = sorted(", method)
         self.assertIn("torch.argsort(expert_ids, stable=True)", method)
