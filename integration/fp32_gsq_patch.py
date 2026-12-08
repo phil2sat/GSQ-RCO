@@ -492,9 +492,6 @@ def patch_async_checkpoint_saving(source: str) -> str:
             except Exception:
                 with self._gsq_save_condition:
                     self._gsq_save_pending -= 1
-                    self._gsq_save_pending_bytes = max(
-                        0, self._gsq_save_pending_bytes - staging_bytes
-                    )
                     self._gsq_save_condition.notify_all()
                 raise
         except Exception:
