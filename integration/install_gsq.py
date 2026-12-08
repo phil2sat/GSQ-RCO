@@ -517,7 +517,7 @@ def patch_gsq_main_progress(source: str) -> str:
 
     # Reuse the run ID selected by the top-level pipeline, including on resume.
     generator_old = '''def generate_run_id():
-    ts = time.strftime("%%Y%%m%%d-%%H%%M%%S")
+    ts = time.strftime("%Y%m%d-%H%M%S")
     short = uuid.uuid4().hex[:6]
     return f"{ts}_{short}"
 '''
@@ -527,7 +527,7 @@ def patch_gsq_main_progress(source: str) -> str:
         if configured_run_id in {".", ".."} or os.path.basename(configured_run_id) != configured_run_id:
             raise ValueError("GSQ_RUN_ID must be a single safe path component.")
         return configured_run_id
-    ts = time.strftime("%%Y%%m%%d-%%H%%M%%S")
+    ts = time.strftime("%Y%m%d-%H%M%S")
     short = uuid.uuid4().hex[:6]
     return f"{ts}_{short}"
 '''
@@ -538,10 +538,10 @@ def patch_gsq_main_progress(source: str) -> str:
     prepare_anchor = "        model.get_inputs(val_all, val_loader)\n"
     prepare_block = (
         prepare_anchor
-        + "        if os.environ.get(\\"RCO_INLINE_GSQ\\", \\"0\\") == \\"1\\":\n"
-        + "            if not hasattr(model, \\"rco_prepare_inline\\"):\n"
-        + "                raise RuntimeError(\\"The Gemma 4 GSQ adapter does not provide inline RCO support.\\")\n"
-        + "            model.rco_prepare_inline(run_id)\n"
+        + '        if os.environ.get("RCO_INLINE_GSQ", "0") == "1":\n'
+        + '            if not hasattr(model, "rco_prepare_inline"):\n'
+        + '                raise RuntimeError("The Gemma 4 GSQ adapter does not provide inline RCO support.")\n'
+        + '            model.rco_prepare_inline(run_id)\n'
     )
     if "model.rco_prepare_inline(run_id)" not in source and prepare_anchor in source:
         source = source.replace(prepare_anchor, prepare_block, 1)
