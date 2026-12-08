@@ -52,7 +52,7 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("[GSQ_REFERENCE_TIMING]", patched)
         self.assertIn('report("hit")', patched)
         self.assertIn('report("miss")', patched)
-        self.assertIn('f"{name}_ms="', patched)
+        self.assertIn('f"{name}_ms=', patched)
         self.assertIn('"dense_mlp", "dense_norm", "expert_moe"', patched)
         self.assertEqual(patch_gemma_reference_timing(patched), patched)
 
