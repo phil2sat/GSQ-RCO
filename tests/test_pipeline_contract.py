@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import runpy
+import shlex
+import sys
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -153,6 +158,90 @@ class PipelineContractTests(unittest.TestCase):
         self.assertIn('--model "$MODEL_FOR_BUILD"', build)
         self.assertIn('CALIBRATION_BITWIDTH="${RCO_CALIBRATION_BITWIDTH:-4}"', search)
         self.assertIn('CALIBRATION_BITWIDTH="${RCO_CALIBRATION_BITWIDTH:-4}"', build)
+
+
+    def test_run_sh_bridge_arguments_are_accepted_by_actual_bridge_cli(self) -> None:
+        run_script = self.read("run.sh")
+        marker = 'run_stage "Build temporary GSQ reference model for global RCO Search" \\\n'
+        self.assertIn(marker, run_script)
+        command_start = run_script.index(marker) + len(marker)
+        command_end = run_script.index("\n\n", command_start)
+        command_lines = run_script[command_start:command_end].splitlines()
+
+        command_tokens = []
+        for line in command_lines:
+            line = line.strip()
+            if line.endswith("\\\\"):
+                line = line[:-1].rstrip()
+            if line:
+                command_tokens.extend(shlex.split(line))
+
+        self.assertGreaterEqual(len(command_tokens), 3)
+        self.assertEqual(command_tokens[0], "python")
+        self.assertEqual(command_tokens[1], '$ROOT/integration/gsq_rco_bridge.py')
+
+        substitutions = {
+            "$MODEL": "/models/source",
+            "$GSQ_RUN_DIR": "/checkpoints/gsq/run",
+            "$GSQ_RUN_DIR/audit": "/checkpoints/gsq/run/audit",
+            "$RCO_INPUT_MODEL": "/models/gsq-rco-overlay",
+            "$NUM_LAYERS": "30",
+            "$RCO_GROUP_SIZE": "64",
+        }
+        cli_args = [substitutions.get(item, item) for item in command_tokens[2:]]
+
+        torch_stub = types.ModuleType("torch")
+        compressed_stub = types.ModuleType("compressed_tensors")
+        compressed_stub.PackedQuantizationCompressor = object
+        safetensors_stub = types.ModuleType("safetensors")
+        safetensors_torch_stub = types.ModuleType("safetensors.torch")
+        safetensors_stub.safe_open = object()
+        safetensors_stub.torch = safetensors_torch_stub
+        safetensors_torch_stub.save_file = object()
+
+        with patch.dict(
+            sys.modules,
+            {
+                "torch": torch_stub,
+                "compressed_tensors": compressed_stub,
+                "safetensors": safetensors_stub,
+                "safetensors.torch": safetensors_torch_stub,
+            },
+        ):
+            namespace = runpy.run_path(
+                str(ROOT / "integration/gsq_rco_bridge.py"),
+                run_name="bridge_cli_test",
+            )
+
+        captured = {}
+
+        def fake_build_full_overlay(*args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return {"decoder_layers": kwargs["num_layers"], "gsq_run_id": "test-run"}
+
+        namespace["build_full_overlay"] = fake_build_full_overlay
+        with patch.object(sys, "argv", ["gsq_rco_bridge.py", *cli_args]):
+            self.assertEqual(namespace["main"](), 0)
+
+        self.assertEqual(
+            captured["kwargs"],
+            {
+                "num_layers": 30,
+                "experts": 128,
+                "group_size": 64,
+                "bits": 4,
+            },
+        )
+        self.assertEqual(
+            [str(value) for value in captured["args"]],
+            [
+                "/models/source",
+                "/checkpoints/gsq/run",
+                "/checkpoints/gsq/run/audit",
+                "/models/gsq-rco-overlay",
+            ],
+        )
 
     def test_bridge_requires_and_processes_every_layer(self) -> None:
         source = self.read("integration/gsq_rco_bridge.py")
