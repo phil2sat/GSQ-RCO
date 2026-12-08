@@ -641,10 +641,17 @@ def patch_gsq_trainer_progress(source: str) -> str:
     if "training_progress.update(" not in source:
         source, count = step_pattern.subn(
             '''                if training_progress is not None:
-                    training_progress.update(
-                        len(epoch_losses),
-                        detail=f"loss={loss:.2e}",
-                    )''',
+                    completed_steps = len(epoch_losses)
+                    if (
+                        completed_steps % step_report_interval == 0
+                        or completed_steps == steps_per_epoch
+                    ):
+                        training_progress.update(
+                            completed_steps,
+                            detail=f"loss={float(loss):.2e}",
+                        )
+                    else:
+                        training_progress.update(completed_steps)''',
             source,
             count=1,
         )
