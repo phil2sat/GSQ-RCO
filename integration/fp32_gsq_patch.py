@@ -824,7 +824,7 @@ def patch_gemma_reference_timing(source: str) -> str:
     return source[:start] + method + source[end:]
 
 def patch_gemma_expert_moe_timing(source: str) -> str:
-    """Measure MoE dispatch stages and group routes with contiguous index ranges."""
+    """Measure MoE dispatch stages and group routes with compact GPU metadata."""
     start = source.index("    def _expert_moe(self, layer, residual, weights=None, return_components=False):")
     end = source.index("    def _feedforward(", start)
     current = source[start:end]
@@ -882,27 +882,26 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         expert_ids = top_indices.reshape(-1)
         route_weights = top_weights.reshape(-1).to(expert_input.dtype)
 
-        # Sort routes once so every expert owns one contiguous range.
+        # Sort routes once and compute compact expert segments on the GPU.
         if timing_enabled:
             phase_started = time.perf_counter()
         route_order = torch.argsort(expert_ids, stable=True)
         sorted_expert_ids = expert_ids.index_select(0, route_order)
-        sorted_ids_host = sorted_expert_ids.detach().cpu().tolist()
+        unique_expert_ids, expert_counts = torch.unique_consecutive(
+            sorted_expert_ids, return_counts=True
+        )
+        group_metadata = torch.stack(
+            (unique_expert_ids, expert_counts), dim=1
+        ).detach().cpu().tolist()
 
         expert_segments = []
         token_counts = []
-        if sorted_ids_host:
-            segment_start = 0
-            current_expert = sorted_ids_host[0]
-            for position in range(1, len(sorted_ids_host)):
-                next_expert = sorted_ids_host[position]
-                if next_expert != current_expert:
-                    expert_segments.append((current_expert, segment_start, position))
-                    token_counts.append(position - segment_start)
-                    current_expert = next_expert
-                    segment_start = position
-            expert_segments.append((current_expert, segment_start, len(sorted_ids_host)))
-            token_counts.append(len(sorted_ids_host) - segment_start)
+        segment_start = 0
+        for expert_id, count in group_metadata:
+            segment_end = segment_start + count
+            expert_segments.append((expert_id, segment_start, segment_end))
+            token_counts.append(count)
+            segment_start = segment_end
 
         if timing_enabled:
             phase_started = mark("grouping", phase_started)
@@ -963,7 +962,6 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
 
 '''
     return source[:start] + method + source[end:]
-
 def patch_gumbel_backward_timing(source: str) -> str:
     """Reuse the forward Gumbel softmax and reduce scale gradients by group."""
     if (
