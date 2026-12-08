@@ -637,12 +637,26 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         del handles, linears
         return sum(gptq_losses) / len(gptq_losses) if gptq_losses else None
 
+    def _freeze_current_layer(self):
+        """Stop autograd from tracking the frozen base weights of this layer.
+
+        GSQ only optimizes the quantizer parameters; the original weights are
+        constants. They were left with requires_grad=True, so every backward
+        pass also built weight gradients for all 128 fused experts of the layer
+        (several seconds per Gumbel step in the dense phase, plus extra VRAM).
+        """
+        layer = self.get_layer_module(self.current_layer_idx)
+        for parameter in layer.parameters():
+            if parameter.requires_grad:
+                parameter.requires_grad_(False)
+
     def get_layer_initialization(self, trainer, gpt_all, config, logging, is_attn=False):
         if is_attn:
             return super().get_layer_initialization(
                 trainer, gpt_all, config, logging, is_attn=True
             )
 
+        self._freeze_current_layer()
         layer = self.get_layer_module(self.current_layer_idx)
         layer_index = self.current_layer_idx
         setup_started = time.monotonic()
@@ -660,6 +674,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             original_dense_train = trainer.train_layer
 
             def train_dense_measured(*args, **kwargs):
+                self._freeze_current_layer()
                 train_started = time.monotonic()
                 try:
                     return original_dense_train(*args, **kwargs)
@@ -707,6 +722,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             layer_idx=None,
             num_layers=None,
         ):
+            self._freeze_current_layer()
             if dense_training_required:
                 dense_train_started = time.monotonic()
                 original_train_layer(
