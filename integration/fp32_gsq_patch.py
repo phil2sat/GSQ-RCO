@@ -826,6 +826,138 @@ def patch_gemma_reference_timing(source: str) -> str:
 '''
     return source[:start] + method + source[end:]
 
+
+def patch_gemma_expert_moe_timing(source: str) -> str:
+    """Measure routing and per-expert GEMM stages only when step timing is enabled."""
+    start = source.index("    def _expert_moe(self, layer, residual, weights=None, return_components=False):")
+    end = source.index("    def _feedforward(", start)
+    current = source[start:end]
+    if "[GSQ_MOE_TIMING]" in current:
+        return source
+
+    method = '''    def _expert_moe(self, layer, residual, weights=None, return_components=False):
+        timing_enabled = os.environ.get("GSQ_STEP_TIMING", "0") == "1"
+        timings = {}
+        explicit_syncs = 0
+        scalar_syncs = 0
+        total_started = time.perf_counter() if timing_enabled else None
+
+        def mark(name, phase_started):
+            nonlocal explicit_syncs
+            if not timing_enabled:
+                return None
+            if residual.is_cuda:
+                torch.cuda.current_stream(residual.device).synchronize()
+                explicit_syncs += 1
+            now = time.perf_counter()
+            timings[name] = timings.get(name, 0.0) + (now - phase_started) * 1000.0
+            return now
+
+        def report(active_experts, token_counts):
+            if not timing_enabled:
+                return
+            if residual.is_cuda:
+                torch.cuda.current_stream(residual.device).synchronize()
+                explicit_syncs += 1
+            total_ms = (time.perf_counter() - total_started) * 1000.0
+            names = (
+                "pre_norm", "router", "grouping", "expert_gather",
+                "gate_gemm", "up_gemm", "activation", "down_gemm",
+                "route_weight", "aggregation", "post_norm",
+            )
+            fields = " ".join(
+                f"{name}_ms={timings.get(name, 0.0):.2f}" for name in names
+            )
+            print(
+                f"[GSQ_MOE_TIMING] layer={self.current_layer_idx} "
+                f"shape={tuple(residual.shape)} active_experts={active_experts} "
+                f"tokens_per_expert={token_counts} scalar_syncs={scalar_syncs} "
+                f"explicit_syncs={explicit_syncs} {fields} total_ms={total_ms:.2f}",
+                flush=True,
+            )
+
+        prefix = self.get_current_layer()
+        flat = residual.reshape(-1, residual.shape[-1])
+        phase_started = time.perf_counter() if timing_enabled else None
+        expert_input = layer.pre_feedforward_layernorm_2(flat)
+        if timing_enabled:
+            phase_started = mark("pre_norm", phase_started)
+
+        _, top_weights, top_indices = layer.router(flat)
+        if timing_enabled:
+            phase_started = mark("router", phase_started)
+
+        token_ids = torch.arange(
+            flat.shape[0], device=flat.device
+        ).repeat_interleave(top_indices.shape[-1])
+        expert_ids = top_indices.reshape(-1)
+        route_weights = top_weights.reshape(-1).to(expert_input.dtype)
+        unique_experts = torch.unique(expert_ids, sorted=True)
+        if timing_enabled:
+            phase_started = mark("grouping", phase_started)
+
+        output = torch.zeros_like(expert_input)
+        intermediate = self.fused_expert_intermediate_size
+        fused = layer.experts
+        token_counts = []
+
+        for expert_id_tensor in unique_experts:
+            expert_id = int(expert_id_tensor.item())
+            if timing_enabled:
+                scalar_syncs += 1
+            selected = expert_ids == expert_id
+            if timing_enabled:
+                token_counts.append(int(selected.sum().item()))
+                scalar_syncs += 1
+            token_idx = token_ids[selected]
+            x = expert_input.index_select(0, token_idx)
+            expert_prefix = f"{prefix}.experts.{expert_id}"
+
+            gate_fallback = fused.gate_up_proj[expert_id, :intermediate, :]
+            up_fallback = fused.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
+            down_fallback = fused.down_proj[expert_id, :, :]
+
+            gate_weight = self._weight(weights, f"{expert_prefix}.gate_proj", gate_fallback)
+            up_weight = self._weight(weights, f"{expert_prefix}.up_proj", up_fallback)
+            down_weight = self._weight(weights, f"{expert_prefix}.down_proj", down_fallback)
+            if timing_enabled:
+                phase_started = mark("expert_gather", phase_started)
+
+            gate = F.linear(x, gate_weight)
+            if timing_enabled:
+                phase_started = mark("gate_gemm", phase_started)
+            up = F.linear(x, up_weight)
+            if timing_enabled:
+                phase_started = mark("up_gemm", phase_started)
+
+            hidden = fused.act_fn(gate) * up
+            if timing_enabled:
+                phase_started = mark("activation", phase_started)
+
+            expert_output = F.linear(hidden, down_weight)
+            if timing_enabled:
+                phase_started = mark("down_gemm", phase_started)
+
+            expert_output = expert_output * route_weights[selected].unsqueeze(-1)
+            if timing_enabled:
+                phase_started = mark("route_weight", phase_started)
+            output.index_add_(0, token_idx, expert_output.to(output.dtype))
+            if timing_enabled:
+                phase_started = mark("aggregation", phase_started)
+
+        if return_components:
+            report(unique_experts.numel(), token_counts)
+            return output, expert_input, top_weights, top_indices
+
+        result = layer.post_feedforward_layernorm_2(output).reshape_as(residual)
+        if timing_enabled:
+            mark("post_norm", phase_started)
+        report(unique_experts.numel(), token_counts)
+        return result
+
+'''
+    return source[:start] + method + source[end:]
+
 def patch_gumbel_backward_timing(source: str) -> str:
     """Reuse the forward Gumbel softmax and reduce scale gradients by group."""
     if (
@@ -1025,6 +1157,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_mse),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_load),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_reference_timing),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_expert_moe_timing),
         (root / "src" / "quantization" / "gumbel_quantizer_int.py", patch_gumbel_backward_timing),
     )
     for path, patch in targets:
