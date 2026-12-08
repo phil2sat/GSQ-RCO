@@ -578,8 +578,8 @@ def patch_gsq_main_progress(source: str) -> str:
             source = source.replace(progress_block, "", 1)
         else:
             progress_save_pattern = re.compile(
-                r"(?m)^[ \t]*save_progress\\(config\\.training\\.checkpoint_dir,\\s*layer_idx,\\n"
-                r"[ \t]*run_id=run_id,\\s*wandb_run_id=wandb_run_id\\)\\n"
+                r"(?m)^[ \t]*save_progress\(config\.training\.checkpoint_dir,\s*layer_idx,\n"
+                r"[ \t]*run_id=run_id,\s*wandb_run_id=wandb_run_id\)\n"
             )
             source, count = progress_save_pattern.subn("", source, count=1)
             if count != 1:
