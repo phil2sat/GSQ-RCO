@@ -93,6 +93,32 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 "Use one ROCm device; distributed expert sharding is not enabled."
             )
 
+    def rco_prepare_inline(self, run_id):
+        """Initialize the independent RCO calibration stream before GSQ offloads embeddings."""
+        if os.environ.get("RCO_INLINE_GSQ", "0") != "1":
+            return
+        from src.utils.rco_inline import RCOInlineRunner
+
+        runner = getattr(self, "_rco_inline_runner", None)
+        if runner is not None:
+            raise RuntimeError("RCO inline runner was already initialized.")
+        runner = RCOInlineRunner(self, run_id)
+        runner.prepare()
+        self._rco_inline_runner = runner
+
+    def rco_process_layer(self, layer_idx):
+        """Run RCO FastOBQ on the current resident GSQ-quantized decoder layer."""
+        runner = getattr(self, "_rco_inline_runner", None)
+        if runner is not None:
+            runner.process_layer(layer_idx)
+
+    def rco_finalize_inline(self, success=True):
+        """Flush and validate the inline RCO stage before GSQ process teardown."""
+        runner = getattr(self, "_rco_inline_runner", None)
+        if runner is not None:
+            runner.finalize(success=bool(success))
+            self._rco_inline_runner = None
+
     def get_layer_module(self, idx):
         return self.model.model.layers[idx]
 
