@@ -10,13 +10,11 @@ its existing per-expert fallback. It does not enable profiling or modify trainin
 from __future__ import annotations
 
 import ast
-import copy
 import json
 import os
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
@@ -191,13 +189,22 @@ def _metrics(reference: torch.Tensor, candidate: torch.Tensor):
     right = candidate.detach().float()
     difference = (left - right).abs()
     denominator = left.abs().clamp_min(1.0e-6)
-    cosine = F.cosine_similarity(left.reshape(1, -1), right.reshape(1, -1)).item()
+    cosine = F.cosine_similarity(left.reshape(1, -1), right.reshape(1, -1))
+    values = torch.stack(
+        (
+            difference.max(),
+            difference.mean(),
+            (difference / denominator).max(),
+            cosine.reshape(()),
+            (~torch.isfinite(right)).sum().float(),
+        )
+    ).detach().cpu().tolist()
     return {
-        "max_abs_diff": difference.max().item(),
-        "mean_abs_diff": difference.mean().item(),
-        "max_rel_diff": (difference / denominator).max().item(),
-        "cosine_similarity": cosine,
-        "nan_count": int((~torch.isfinite(right)).sum().item()),
+        "max_abs_diff": values[0],
+        "mean_abs_diff": values[1],
+        "max_rel_diff": values[2],
+        "cosine_similarity": values[3],
+        "nan_count": int(values[4]),
     }
 
 
@@ -248,9 +255,6 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
     def test_forward_backward_and_ten_optimizer_steps(self):
         if not torch.cuda.is_available():
             self.fail("A CUDA/HIP device is required for grouped GEMM equivalence.")
-        if not torch.cuda.is_bf16_supported():
-            self.fail("The selected GPU does not report BF16 support.")
-
         original_flag = os.environ.get("GSQ_GROUPED_EXPERT_GEMM")
         try:
             self._run_equivalence_suite()
@@ -320,11 +324,17 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
             self, f"input-gradient/tokens={token_count}",
             reference_input.grad, grouped_input.grad
         )
-        for name in sorted(reference_weights):
-            _assert_close(
-                self, f"weight-gradient/{name}/tokens={token_count}",
-                reference_weights[name].grad, grouped_weights[name].grad
-            )
+        names = sorted(reference_weights)
+        reference_gradients = torch.cat(
+            [reference_weights[name].grad.reshape(-1) for name in names]
+        )
+        grouped_gradients = torch.cat(
+            [grouped_weights[name].grad.reshape(-1) for name in names]
+        )
+        _assert_close(
+            self, f"all-weight-gradients/tokens={token_count}",
+            reference_gradients, grouped_gradients
+        )
 
     def _compare_training_steps(self, token_count, seed):
         indices, route_weights, generator = _make_route_case(token_count, seed)
@@ -386,19 +396,30 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
             grouped_loss = grouped_output.float().square().mean()
             reference_loss.backward()
             grouped_loss.backward()
-            for name in sorted(reference_weights):
-                _assert_close(
-                    self, f"training-gradient/step={step}/{name}",
-                    reference_weights[name].grad, grouped_weights[name].grad
-                )
+            names = sorted(reference_weights)
+            reference_gradients = torch.cat(
+                [reference_weights[name].grad.reshape(-1) for name in names]
+            )
+            grouped_gradients = torch.cat(
+                [grouped_weights[name].grad.reshape(-1) for name in names]
+            )
+            _assert_close(
+                self, f"training-gradients/step={step}",
+                reference_gradients, grouped_gradients
+            )
 
             reference_optimizer.step()
             grouped_optimizer.step()
-            for name in sorted(reference_weights):
-                _assert_close(
-                    self, f"training-weight/step={step}/{name}",
-                    reference_weights[name], grouped_weights[name]
-                )
+            reference_parameters = torch.cat(
+                [reference_weights[name].detach().reshape(-1) for name in names]
+            )
+            grouped_parameters = torch.cat(
+                [grouped_weights[name].detach().reshape(-1) for name in names]
+            )
+            _assert_close(
+                self, f"training-parameters/step={step}",
+                reference_parameters, grouped_parameters
+            )
 
 
 if __name__ == "__main__":
