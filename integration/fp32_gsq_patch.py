@@ -828,7 +828,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
     start = source.index("    def _expert_moe(self, layer, residual, weights=None, return_components=False):")
     end = source.index("    def _feedforward(", start)
     current = source[start:end]
-    if "[GSQ_MOE_TIMING]" in current:
+    if "[GSQ_GROUPED_EXPERT_GEMM]" in current:
         return source
 
     method = '''    def _expert_moe(self, layer, residual, weights=None, return_components=False):
@@ -851,7 +851,7 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             total_wall_ms = (time.perf_counter() - total_started) * 1000.0
             names = (
                 "pre_norm", "router", "grouping", "expert_gather",
-                "gate_gemm", "up_gemm", "activation", "down_gemm",
+                "gate_gemm", "up_gemm", "activation", "down_gemm", "grouped_gemm",
                 "route_weight", "aggregation", "post_norm",
             )
             fields = " ".join(
@@ -920,45 +920,124 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
 
-        for expert_id, segment_start, segment_end in expert_segments:
-            phase_started = time.perf_counter() if timing_enabled else None
-            route_positions = route_order[segment_start:segment_end]
-            token_idx = token_ids.index_select(0, route_positions)
-            x = expert_input.index_select(0, token_idx)
-            expert_prefix = f"{prefix}.experts.{expert_id}"
+        grouped_expert_gemm = os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "0") == "1"
+        if grouped_expert_gemm:
+            # Bucket experts by the next power-of-two token capacity.
+            buckets = {}
+            for expert_id, segment_start, segment_end in expert_segments:
+                token_count = segment_end - segment_start
+                bucket_size = 1 << (token_count - 1).bit_length()
+                buckets.setdefault(bucket_size, []).append(
+                    (expert_id, segment_start, segment_end)
+                )
 
-            gate_fallback = fused.gate_up_proj[expert_id, :intermediate, :]
-            up_fallback = fused.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
-            down_fallback = fused.down_proj[expert_id, :, :]
+            for bucket_size, segments in sorted(buckets.items()):
+                phase_started = time.perf_counter() if timing_enabled else None
+                input_batches = []
+                fused_weight_batches = []
+                down_weight_batches = []
+                route_positions_batches = []
+                token_indices_batches = []
+                route_weight_batches = []
+                valid_counts = []
 
-            gate_weight = self._weight(weights, f"{expert_prefix}.gate_proj", gate_fallback)
-            up_weight = self._weight(weights, f"{expert_prefix}.up_proj", up_fallback)
-            down_weight = self._weight(weights, f"{expert_prefix}.down_proj", down_fallback)
-            if timing_enabled:
-                phase_started = mark("expert_gather", phase_started)
+                for expert_id, segment_start, segment_end in segments:
+                    route_positions = route_order[segment_start:segment_end]
+                    token_idx = token_ids.index_select(0, route_positions)
+                    x = expert_input.index_select(0, token_idx)
+                    expert_prefix = f"{prefix}.experts.{expert_id}"
 
-            gate = F.linear(x, gate_weight)
-            if timing_enabled:
-                phase_started = mark("gate_gemm", phase_started)
-            up = F.linear(x, up_weight)
-            if timing_enabled:
-                phase_started = mark("up_gemm", phase_started)
+                    gate_fallback = fused.gate_up_proj[expert_id, :intermediate, :]
+                    up_fallback = fused.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
+                    down_fallback = fused.down_proj[expert_id, :, :]
+                    gate_weight = self._weight(
+                        weights, f"{expert_prefix}.gate_proj", gate_fallback
+                    )
+                    up_weight = self._weight(
+                        weights, f"{expert_prefix}.up_proj", up_fallback
+                    )
+                    down_weight = self._weight(
+                        weights, f"{expert_prefix}.down_proj", down_fallback
+                    )
 
-            hidden = fused.act_fn(gate) * up
-            if timing_enabled:
-                phase_started = mark("activation", phase_started)
+                    padded_x = x.new_zeros((bucket_size, x.shape[-1]))
+                    padded_x[:x.shape[0]] = x
+                    input_batches.append(padded_x)
+                    fused_weight_batches.append(torch.cat((gate_weight, up_weight), dim=0))
+                    down_weight_batches.append(down_weight)
+                    route_positions_batches.append(route_positions)
+                    token_indices_batches.append(token_idx)
+                    route_weight_batches.append(
+                        route_weights.index_select(0, route_positions)
+                    )
+                    valid_counts.append(x.shape[0])
 
-            expert_output = F.linear(hidden, down_weight)
-            if timing_enabled:
-                phase_started = mark("down_gemm", phase_started)
+                input_batch = torch.stack(input_batches, dim=0)
+                fused_weight_batch = torch.stack(fused_weight_batches, dim=0)
+                down_weight_batch = torch.stack(down_weight_batches, dim=0)
 
-            selected_route_weights = route_weights.index_select(0, route_positions)
-            expert_output = expert_output * selected_route_weights.unsqueeze(-1)
-            if timing_enabled:
-                phase_started = mark("route_weight", phase_started)
-            output.index_add_(0, token_idx, expert_output.to(output.dtype))
-            if timing_enabled:
-                phase_started = mark("aggregation", phase_started)
+                # One batched GEMM computes gate and up projections together.
+                fused_projection = torch.bmm(
+                    input_batch, fused_weight_batch.transpose(1, 2)
+                )
+                gate, up = fused_projection.split(intermediate, dim=-1)
+                hidden = fused.act_fn(gate) * up
+
+                # One batched GEMM computes all expert down projections.
+                expert_outputs = torch.bmm(
+                    hidden, down_weight_batch.transpose(1, 2)
+                )
+                if timing_enabled:
+                    phase_started = mark("grouped_gemm", phase_started)
+
+                for index, valid_count in enumerate(valid_counts):
+                    expert_output = expert_outputs[index, :valid_count]
+                    token_idx = token_indices_batches[index]
+                    selected_route_weights = route_weight_batches[index]
+                    expert_output = expert_output * selected_route_weights.unsqueeze(-1)
+                    output.index_add_(0, token_idx, expert_output.to(output.dtype))
+                if timing_enabled:
+                    phase_started = mark("aggregation", phase_started)
+        else:
+            for expert_id, segment_start, segment_end in expert_segments:
+                phase_started = time.perf_counter() if timing_enabled else None
+                route_positions = route_order[segment_start:segment_end]
+                token_idx = token_ids.index_select(0, route_positions)
+                x = expert_input.index_select(0, token_idx)
+                expert_prefix = f"{prefix}.experts.{expert_id}"
+
+                gate_fallback = fused.gate_up_proj[expert_id, :intermediate, :]
+                up_fallback = fused.gate_up_proj[expert_id, intermediate : 2 * intermediate, :]
+                down_fallback = fused.down_proj[expert_id, :, :]
+
+                gate_weight = self._weight(weights, f"{expert_prefix}.gate_proj", gate_fallback)
+                up_weight = self._weight(weights, f"{expert_prefix}.up_proj", up_fallback)
+                down_weight = self._weight(weights, f"{expert_prefix}.down_proj", down_fallback)
+                if timing_enabled:
+                    phase_started = mark("expert_gather", phase_started)
+
+                gate = F.linear(x, gate_weight)
+                if timing_enabled:
+                    phase_started = mark("gate_gemm", phase_started)
+                up = F.linear(x, up_weight)
+                if timing_enabled:
+                    phase_started = mark("up_gemm", phase_started)
+
+                hidden = fused.act_fn(gate) * up
+                if timing_enabled:
+                    phase_started = mark("activation", phase_started)
+
+                expert_output = F.linear(hidden, down_weight)
+                if timing_enabled:
+                    phase_started = mark("down_gemm", phase_started)
+
+                selected_route_weights = route_weights.index_select(0, route_positions)
+                expert_output = expert_output * selected_route_weights.unsqueeze(-1)
+                if timing_enabled:
+                    phase_started = mark("route_weight", phase_started)
+                output.index_add_(0, token_idx, expert_output.to(output.dtype))
+                if timing_enabled:
+                    phase_started = mark("aggregation", phase_started)
 
         if return_components:
             report(len(expert_segments), token_counts)
