@@ -247,7 +247,7 @@ fi
 export CLEAN_GSQ_RCO_INPUT
 
 if [[ "$FORCE" == "1" ]]; then
-  RCO_DATABASE_DIR="$RCO_SAVE_DIR/$MODEL_NAME/4bit"
+  RCO_DATABASE_DIR="$RCO_SAVE_DIR/$MODEL_NAME/${RCO_CALIBRATION_BITWIDTH}bit"
   FORCE_TARGETS=(
     "$RCO_DATABASE_DIR"
     "$RCO_SEARCH_DIR"
@@ -288,14 +288,14 @@ run_stage() {
 
 printf '[PIPELINE] model=%s layers=%d dtype=%s run_id=%s\n' "$MODEL" "$NUM_LAYERS" "$GSQ_DTYPE" "$GSQ_RUN_ID"
 printf '[PIPELINE] GSQ resume=%s RCO resume=%s inline=%s\n' "$GSQ_RESUME" "$RCO_RESUME" "$RCO_INLINE_GSQ"
-printf '[PIPELINE] RCO database=%s/%s/4bit\n' "$RCO_SAVE_DIR" "$MODEL_NAME"
+printf '[PIPELINE] RCO database=%s/%s/%sbit\n' "$RCO_SAVE_DIR" "$MODEL_NAME" "$RCO_CALIBRATION_BITWIDTH"
 printf '[PIPELINE] RCO calibration=%s tokens=%s sequence_length=%s batch_size=%s bitwidths=%s calibration_bitwidth=%s\n' \
   "$RCO_CALIBRATION_DATA" "$RCO_CALIBRATION_TOKENS" "$RCO_SEQUENCE_LENGTH" \
   "$RCO_CALIBRATION_BATCH_SIZE" "$RCO_BITWIDTHS" "$RCO_CALIBRATION_BITWIDTH"
 
 run_stage "GSQ plus layerwise inline RCO FastOBQ" bash "$ROOT/scripts/run_gsq.sh"
 
-python - "$GSQ_RUN_DIR/progress.json" "$NUM_LAYERS" "$RCO_SAVE_DIR/$MODEL_NAME/4bit/rtn-fallback-report.json" "$GSQ_RUN_ID" <<'PY'
+python - "$GSQ_RUN_DIR/progress.json" "$NUM_LAYERS" "$RCO_SAVE_DIR/$MODEL_NAME/${RCO_CALIBRATION_BITWIDTH}bit/rtn-fallback-report.json" "$GSQ_RUN_ID" <<'PY'
 import json
 import sys
 from pathlib import Path
