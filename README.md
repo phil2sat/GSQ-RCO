@@ -40,6 +40,40 @@ Monitor the active process:
 tail -f /tmp/current_run.log
 ```
 
+
+Measure the complete standalone GSQ stage with GNU `time -v`. This includes launcher setup, preflight, upstream patch installation, model/training preparation, all expert work, validation, and checkpoint writes. The report records end-to-end wall time, process user/system CPU time, CPU utilization, and maximum resident memory:
+
+```bash
+GSQ_WALLTIME_DIR=/server/models/gemma4-gsq-rco/walltime \
+  bash scripts/measure_gsq_walltime.sh
+```
+
+For an isolated four-expert diagnostic (not a complete model run), use a separate runtime and checkpoint directory:
+
+```bash
+GSQ_CPU_ROUTE_GROUPING=1 \
+GSQ_GROUPED_EXPERT_GEMM=1 \
+GSQ_DTYPE=bf16 \
+GSQ_CONFIG=configs/test_layer0_step.yaml \
+GSQ_STEP_TIMING=1 \
+GSQ_STEP_TIMING_LIMIT=2 \
+GSQ_EXPERT_IDS=0,1,2,3 \
+GSQ_MAX_LAYERS=1 \
+GSQ_RUNTIME=/tmp/gsq-walltime-four-experts \
+GSQ_ACT_CACHE_DIR=/tmp/gsq-walltime-four-experts/actcache \
+GSQ_WALLTIME_DIR=/tmp/gsq-walltime-four-experts/reports \
+bash scripts/measure_gsq_walltime.sh 2>&1 | tee /tmp/gsq-walltime-four-experts.log
+```
+
+The diagnostic intentionally quantizes only experts 0–3 of layer 0. Its checkpoint is incomplete and must not be used as a model artifact. The resulting report is written under `GSQ_WALLTIME_DIR`; `[GSQ_STEP_TIMING]`, `[GSQ_MOE_TIMING]`, and `[GSQ_REFERENCE_TIMING]` remain available in the terminal log. Compare wall-clock seconds with CPU time and the existing per-expert wall durations; do not interpret a single GPU utilization sample as whole-run idle time.
+
+Run the launcher regression test with:
+
+```bash
+python -m unittest discover -s tests -p test_gsq_walltime.py -v
+bash -n scripts/measure_gsq_walltime.sh
+```
+
 Filter RCO measurements:
 
 ```bash
