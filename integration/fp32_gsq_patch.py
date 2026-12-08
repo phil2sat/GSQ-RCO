@@ -747,11 +747,12 @@ def patch_gumbel_backward_timing(source: str) -> str:
             soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)
             soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)
 """
-    source = _replace_once(
-        source,
+    if old_recompute not in source:
+        raise RuntimeError("Missing Gumbel backward softmax recomputation block")
+    source = source.replace(
         old_recompute,
         "        soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)\n",
-        "Gumbel backward softmax recomputation",
+        1,
     )
 
     old_scale_grad = """        grad_scales = torch.zeros_like(scales)
