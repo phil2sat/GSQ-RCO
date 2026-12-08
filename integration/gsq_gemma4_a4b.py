@@ -794,9 +794,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 self._freeze_current_layer()
                 train_started = time.monotonic()
                 try:
-                    result = original_dense_train(*args, **kwargs)
-                    self.flush_pending_saves()
-                    return result
+                    return original_dense_train(*args, **kwargs)
                 finally:
                     self._gsq_eta.record_dense_train(
                         layer_index, time.monotonic() - train_started
@@ -944,11 +942,6 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             if losses:
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
 
-            # Checkpoints are written while subsequent experts are being trained.
-            # Flush only at the layer boundary so saved progress never points at
-            # incomplete expert shards.
-            self.flush_pending_saves()
-
             self._expert_calibration_cache = None
             self._reference_cache_clear()
             self._gsq_train_input_prefetch_cache = None
@@ -1009,17 +1002,43 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 raise ValueError(f"Unsupported fused expert projection: {proj_kind}")
 
     def load_from_disc(self, layer_name):
+        """Restore disk-backed tensors while retaining quantized weights already applied in memory."""
         prefixes = self._layer_prefixes(layer_name)
+        saved_prefixes = set(
+            getattr(self, "_gsq_in_memory_saved_prefixes", set())
+        )
         file_prefixes = list(prefixes["non_mlp"])
         files = []
+        skipped_prefixes = 0
+
         for prefix in file_prefixes:
-            files.append((prefix, os.path.join(self.save_dir, prefix.replace(".", "_") + ".safetensors")))
+            if prefix in saved_prefixes:
+                skipped_prefixes += 1
+                continue
+            files.append((
+                prefix,
+                os.path.join(
+                    self.save_dir,
+                    prefix.replace(".", "_") + ".safetensors",
+                ),
+            ))
+
         layer = self.get_layer_module(self.current_layer_idx)
         if bool(getattr(layer, "enable_moe_block", False)):
             base = f"{self.layer_prefix}.{self.current_layer_idx}.experts"
             for expert_id in range(self.num_experts):
                 prefix = f"{base}.{expert_id}"
-                files.append((prefix, os.path.join(self.save_dir, prefix.replace(".", "_") + ".safetensors")))
+                if prefix in saved_prefixes:
+                    skipped_prefixes += 1
+                    continue
+                files.append((
+                    prefix,
+                    os.path.join(
+                        self.save_dir,
+                        prefix.replace(".", "_") + ".safetensors",
+                    ),
+                ))
+
         for prefix, path in files:
             if not os.path.isfile(path):
                 raise FileNotFoundError(f"Missing GSQ layer shard: {path}")
@@ -1027,4 +1046,20 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             for name, tensor in self._current_file.items():
                 self._restore_tensor(name, tensor)
             self._current_file = None
+
+        layer_prefix = f"{self.layer_prefix}.{self.current_layer_idx}."
+        self._gsq_in_memory_saved_prefixes = {
+            prefix
+            for prefix in saved_prefixes
+            if not prefix.startswith(layer_prefix)
+        }
+
+        if skipped_prefixes and self.rank == 0:
+            print(
+                "[GSQ_ASYNC_SAVE] "
+                f"status=loaded_from_memory layer={self.current_layer_idx} "
+                f"skipped_disk_prefixes={skipped_prefixes}",
+                flush=True,
+            )
+
         torch.cuda.empty_cache()
