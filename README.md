@@ -257,6 +257,151 @@ The GSQ runtime now reports a model-wide, architecture-weighted ETA rather than 
 
 **Current implementation boundary:** `GSQ_STEP_TIMING=1` provides step-phase timing and memory telemetry, but the repository does not yet produce a validated automatic whole-layer or whole-run ETA. The first hardware benchmark is required to establish the actual rate on the target WX 9100.
 
+## GSQ GFX900 MoE performance optimizations (2026-12-08)
+
+This section records the production-path optimizations validated on the AMD Radeon Pro WX 9100 (GFX900) with the isolated TheRock ROCm environment. The current implementation is intentionally retained: the user has started a normal GSQ run and considers the measured optimization state satisfactory. Do not start additional profiling or remote diagnostics while that run is active.
+
+### Hardware and numerical constraints
+
+- GPU: AMD Radeon Pro WX 9100, architecture `gfx900`, 16 GiB HBM2.
+- CPU: Intel Core i7-4790K.
+- Runtime used for the optimization measurements: TheRock ROCm 10.2 stack, HIP 7.17, PyTorch 2.15.0.
+- The qualified optimization path uses BF16. FP16 is not part of this qualification and must not be substituted: previous target-hardware observations showed numerical instability (NaN/Inf) for larger values.
+- Preserve BF16 through expert inputs, weights, batched GEMMs, and gradients. Do not introduce blanket FP32 conversions as a performance workaround.
+- The target is a memory-bandwidth-sensitive GFX900 device. Theoretical peak FLOPs alone are not a reliable predictor of observed throughput.
+
+### Grouped expert GEMM: default enabled
+
+The Gemma 4 `_expert_moe` runtime patch now defaults `GSQ_GROUPED_EXPERT_GEMM` to `1`. The existing per-expert implementation remains available as a fallback by setting the variable to `0`.
+
+The grouped implementation:
+
+1. Groups active experts by their routed-token count.
+2. Assigns each expert to the next power-of-two token-capacity bucket.
+3. Pads each expert's token input to that bucket capacity.
+4. Stacks inputs and gate/up/down weights for experts in the same bucket.
+5. Executes gate and up projections together in one batched matrix multiplication (`torch.bmm`).
+6. Applies the existing activation and gate multiplication.
+7. Executes all down projections in a second batched matrix multiplication.
+8. Removes padded rows and applies route weights before accumulating outputs into the original token positions.
+
+This replaces many small per-expert GEMM launches with two batched GEMM operations per bucket. The implementation preserves the original expert-weight lookup path and retains the non-grouped branch for controlled comparison or rollback. The optimization is opt-out, not opt-in:
+
+```bash
+GSQ_GROUPED_EXPERT_GEMM=1
+```
+
+Disable it for a comparison run with:
+
+```bash
+GSQ_GROUPED_EXPERT_GEMM=0
+```
+
+### CPU route grouping: default enabled
+
+The route metadata path now defaults `GSQ_CPU_ROUTE_GROUPING` to `1`. It copies the flattened expert IDs to host memory, sorts route positions on the CPU by expert ID, builds contiguous expert segments, and transfers the resulting route-order index tensor back to the device.
+
+The previous GPU-sort implementation remains available as a fallback:
+
+```bash
+GSQ_CPU_ROUTE_GROUPING=0
+```
+
+The CPU path was tested on the target device, but it did **not** show a measurable end-to-end speed improvement over the previous GPU-sort-plus-host-metadata path. Measured grouping time remained approximately 8.5–9.5 ms. The CPU path is currently retained as the default implementation, not because it has demonstrated a speedup, but because its observed end-to-end behavior was comparable. The GPU fallback remains available for future A/B comparisons.
+
+The current instrumentation reports grouping as one combined host-time phase. It does not yet isolate the device-to-host copy, Python sorting, and host-to-device route-order construction. Do not infer the cost of any one of those sub-operations from `grouping_host_ms`.
+
+### Correctness qualification
+
+A hardware-only BF16 equivalence test was added at `tests/test_grouped_expert_equivalence.py`. It compares the production `_expert_moe` method with grouped GEMM enabled and with the original per-expert fallback.
+
+The test covers:
+
+- Forward outputs.
+- Input gradients.
+- Gradients for all expert weights.
+- Ten SGD training steps, including forward values, gradients, and updated parameters after every step.
+- Three routed-token counts (19, 37, and 64) with deterministic seeds.
+- Finite-value checks and configurable absolute/relative tolerances (default `0.05`).
+
+The user ran this hardware test and reported that it passed. This is a successful targeted equivalence qualification for the tested synthetic shapes and tolerances; it is not a proof of bitwise identity for every production shape, model layer, or training trajectory.
+
+Run the test on the target ROCm device with:
+
+```bash
+source ~/therock/activate axolotl
+GSQ_RUN_GROUPED_EQUIVALENCE=1 python -m unittest discover -s tests -p test_grouped_expert_equivalence.py -v
+```
+
+The test does not use a profiler and does not change the production training run.
+
+### Measured performance on the target GPU
+
+Measurements were collected with the existing host-side `GSQ_MOE_TIMING` and `GSQ_REFERENCE_TIMING` instrumentation on a one-layer BF16 run with residual shape `(1, 512, 2816)`. The MoE routing produced approximately 91–98 active experts and 1,024 total routes (512 tokens × top-2 routing).
+
+Representative measurements after grouped GEMM was enabled:
+
+| Active experts | Maximum tokens/expert | Padding efficiency | Grouping | Grouped GEMM | Aggregation | MoE total | Reference total |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 96 | 317 | 13.46% | 8.74 ms | 23.68 ms* | 3.61 ms | 97.48 ms | 100.50 ms |
+| 91 | 306 | 14.71% | 8.94 ms | 12.67 ms | 3.23 ms | 93.62 ms | 95.91 ms |
+| 98 | 262 | 15.95% | 9.07 ms | 13.67 ms | 3.62 ms | 99.56 ms | 102.15 ms |
+
+Additional repeated samples showed approximately:
+
+- CPU route grouping: 8.46–9.47 ms.
+- Grouped GEMM: 12.68–13.90 ms in ordinary samples.
+- Route weighting and aggregation: 3.36–3.48 ms in repeated samples.
+- MoE total: approximately 93.6–100.1 ms.
+- Reference-cache hits: approximately 1.4–2.9 ms.
+- Expert 0/1 quantization steps: approximately 31–34 ms.
+- Free VRAM during these runs: approximately 12.6–13.1 GiB.
+
+`23.68 ms` is an observed grouped-GEMM outlier; the repeated measurements were closer to 13 ms. Keep it in the record rather than treating it as the normal execution time.
+
+Before grouped GEMM, the per-expert MoE path was typically around 196–210 ms for the same workload. With grouped GEMM, the measured total fell to approximately 91–100 ms, a reduction of roughly 52–54% in this workload. Dense-reference cache misses also fell from approximately 200–220 ms to approximately 97–103 ms. Cache-hit timings are a separate fast path and must not be compared directly with cache misses.
+
+The padding-efficiency metric is defined as:
+
+`100 × total routed tokens / (active experts × maximum tokens routed to any active expert)`.
+
+The low global percentage does not by itself invalidate the optimization: experts are bucketed by the next power-of-two capacity, so actual padding is evaluated within each bucket. The current log prints the global metric for visibility, not a bucket-weighted execution-cost model.
+
+### Instrumentation and profiling constraints
+
+Enable the existing timing output with:
+
+```bash
+GSQ_STEP_TIMING=1 GSQ_STEP_TIMING_LIMIT=2 bash scripts/run_gsq.sh
+```
+
+The MoE record includes stage host timings, active expert count, per-expert token counts, maximum token count, global padding efficiency, and total wall time. It reports one explicit stream synchronization at the end of the measured MoE call (`syncs=1`). The stage values are host-side elapsed-time measurements around asynchronous device operations; they are not independent device-kernel timings.
+
+Do not use `rocprof`, `rocprofv3`, PyTorch Profiler, or another external ROCm profiler for this optimization work. The user has explicitly reported that profiler use can crash the system/server. Do not add extra GPU events, synchronization points, or profiling capture cycles without an explicit request. Continue using the existing low-overhead instrumentation only.
+
+### Current operating configuration and next step
+
+The optimization defaults in `integration/fp32_gsq_patch.py` are:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `GSQ_GROUPED_EXPERT_GEMM` | `1` | Enable power-of-two bucketed batched expert GEMMs |
+| `GSQ_CPU_ROUTE_GROUPING` | `1` | Build route grouping metadata on the CPU |
+| `GSQ_STEP_TIMING` | `0` | Enable step/MoE timing when set to `1` |
+
+The normal run started by the user on 2026-12-08 is in progress. Its completion status and production-run performance have not yet been reported. Do not claim that a full model run has passed based on the one-layer benchmark or the equivalence test. The immediate next action is to let the normal run proceed and review its existing run log/results after the user provides them. Avoid further optimization changes until that run provides evidence that they are needed.
+
+For a reproducible one-layer timing run, the previously used command was:
+
+```bash
+GSQ_CPU_ROUTE_GROUPING=1 GSQ_GROUPED_EXPERT_GEMM=1 \
+GSQ_DTYPE=bf16 GSQ_CONFIG=configs/test_layer0_step.yaml \
+GSQ_STEP_TIMING=1 GSQ_STEP_TIMING_LIMIT=2 GSQ_EXPERT_IDS=0,1 \
+GSQ_MAX_LAYERS=1 GSQ_RUNTIME=/tmp/gsq-timing-gpu-grouping \
+GSQ_ACT_CACHE_DIR=/tmp/gsq-timing-gpu-grouping/actcache \
+bash scripts/run_gsq.sh 2>&1 | grep -E "GSQ_STEP_TIMING|GSQ_MOE_TIMING|GSQ_REFERENCE_TIMING"
+```
+
 ## Hardware validation status (2026-12-07)
 
 ### RCO layer-at-a-time loading and single-sweep MoE calibration
