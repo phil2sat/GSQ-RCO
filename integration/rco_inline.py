@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Run RCO FastOBQ one decoder layer at a time inside the GSQ model lifecycle."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import torch
+
+
+class RCOInlineRunner:
+    """Keep an independent C4 activation stream while quantizing resident GSQ layers."""
+
+    def __init__(self, wrapper: Any, run_id: str) -> None:
+        self.wrapper = wrapper
+        self.model = wrapper.model
+        self.run_id = str(run_id)
+        self.root = Path(os.environ.get("GSQ_RCO_ROOT", "")).expanduser().resolve()
+        self.rco_root = Path(os.environ.get("RCO_ROOT", self.root / "vendor" / "RCO")).expanduser().resolve()
+        if not self.root.is_dir():
+            raise RuntimeError("GSQ_RCO_ROOT must point to the GSQ-RCO repository root.")
+        if not (self.rco_root / "src" / "quant" / "quantizer.py").is_file():
+            raise FileNotFoundError(f"RCO source checkout is incomplete: {self.rco_root}")
+
+        for entry in (self.root, self.rco_root, self.rco_root / "src"):
+            value = str(entry)
+            if value not in sys.path:
+                sys.path.insert(0, value)
+
+        import quant.model_utils as model_utils
+        from data import get_data
+        from quant.gemma4_support import Gemma4Quantizer, patch_model_utils, unfuse_gemma4_block
+        from transformers import AutoTokenizer
+
+        patch_model_utils(model_utils)
+        self._input_collector = model_utils.InputCollector
+        self._forward_interrupt = model_utils.ForwardInterrupt
+        self._get_data = get_data
+        self._unfuse_block = unfuse_gemma4_block
+
+        self.model_path = Path(str(getattr(self.model.config, "_name_or_path", "") or wrapper.ckpt_path)).expanduser().resolve()
+        if not (self.model_path / "config.json").is_file():
+            raise FileNotFoundError(f"RCO inline source model is missing config.json: {self.model_path}")
+        self.model.config._name_or_path = str(self.model_path)
+
+        self.device = torch.device(wrapper.device)
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("RCO inline FastOBQ requires the active GSQ HIP/CUDA device.")
+
+        self.calibration_dataset = os.environ.get("RCO_CALIBRATION_DATA", "c4")
+        self.calibration_tokens = self._positive_int("RCO_CALIBRATION_TOKENS", 32768)
+        self.sequence_length = self._positive_int("RCO_SEQUENCE_LENGTH", 512)
+        self.bitwidth_options = self._int_list("RCO_BITWIDTHS", "3,4,5,8")
+        self.calibration_bitwidth = self._positive_int("RCO_CALIBRATION_BITWIDTH", 4)
+        if self.calibration_bitwidth not in self.bitwidth_options:
+            raise ValueError("RCO_CALIBRATION_BITWIDTH must be included in RCO_BITWIDTHS.")
+        if self.calibration_bitwidth not in (4, 8):
+            raise ValueError("The Gemma 4 RCO replay adapter supports 4-bit or 8-bit calibration weights.")
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(self.model_path),
+            use_fast=False,
+            trust_remote_code=True,
+        )
+        calibration_data = self._get_data(
+            self.calibration_dataset,
+            self.calibration_tokens,
+            self.sequence_length,
+            tokenizer,
+            train=True,
+        )
+        if not calibration_data:
+            raise RuntimeError("RCO calibration loader returned no C4 sequences.")
+        self.data_loader = [([], {"input_ids": item}) for item in calibration_data]
+
+        save_root = Path(
+            os.environ.get(
+                "RCO_SAVE_DIR",
+                "/server/models/gemma4-gsq-rco/rco",
+            )
+        ).expanduser().resolve()
+        model_name = os.environ.get("MODEL_NAME", self.model_path.name)
+        self.database_dir = save_root / model_name / f"{self.calibration_bitwidth}bit"
+        self.database_dir.mkdir(parents=True, exist_ok=True)
+
+        obq_kwargs = {
+            "rel_damp": float(os.environ.get("RCO_REL_DAMP", "0.01")),
+            "block_size": self._positive_int("RCO_BLOCK_SIZE", 128),
+            "perchannel": True,
+            "group_size": self._positive_int("RCO_GROUP_SIZE", 64),
+            "sym": True,
+            "act_order": False,
+        }
+        self.quantizer = Gemma4Quantizer(
+            self.model,
+            self.data_loader,
+            quantizable_modules=r".*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj)$",
+            pre_block_modules=["model.language_model.embed_tokens"],
+            save_dir=str(self.database_dir),
+            block_modules="model.language_model.layers",
+            obq_kwargs=obq_kwargs,
+            device=self.device,
+            cpu_offload_modules=True,
+            cpu_offload_activations=True,
+            verbose=True,
+        )
+        self.quantizer._calibration_bitwidth = self.calibration_bitwidth
+        self.quantizer._rtn_bitwidth_options = list(self.bitwidth_options)
+        self.quantizer._rco_resume_enabled = os.environ.get("RCO_RESUME", "0") == "1"
+        self.quantizer._rtn_started_at = datetime.now(timezone.utc)
+        self.quantizer._rtn_started_clock = time.perf_counter()
+        self.quantizer._rtn_replay_records = []
+        self.quantizer._rtn_fallback_records = []
+        self.quantizer._gsq_rco_quality = None
+        self.quantizer._gsq_rco_quality_records = []
+        self.quantizer._rtn_max_layers = None
+        self.quantizer._rco_experts_completed = 0
+        self.quantizer._rco_experts_started = time.perf_counter()
+        self.quantizer._rco_experts_total = sum(
+            int(getattr(layer, "enable_moe_block", False)) * self.wrapper.num_experts
+            for layer in self.wrapper.model.model.language_model.layers
+        )
+        self.input_args: list[tuple[torch.Tensor, ...]] = []
+        self.metadata: list[dict] = []
+        self.shared_states: list[dict] = []
+        self.completed_layers: list[int] = []
+        self.prepared = False
+        self.finalized = False
+
+        self.quantizer._ensure_resume_manifest(
+            self.bitwidth_options,
+            self.calibration_bitwidth,
+        )
+        print(
+            "[RCO INLINE] configured "
+            f"run_id={self.run_id} database={self.database_dir} "
+            f"calibration={self.calibration_dataset} tokens={self.calibration_tokens} "
+            f"sequence_length={self.sequence_length} bitwidths={self.bitwidth_options}",
+            flush=True,
+        )
+
+    @staticmethod
+    def _positive_int(name: str, default: int) -> int:
+        try:
+            value = int(os.environ.get(name, str(default)))
+        except ValueError as error:
+            raise ValueError(f"{name} must be a positive integer.") from error
+        if value < 1:
+            raise ValueError(f"{name} must be a positive integer.")
+        return value
+
+    @staticmethod
+    def _int_list(name: str, default: str) -> list[int]:
+        try:
+            values = [int(item.strip()) for item in os.environ.get(name, default).split(",") if item.strip()]
+        except ValueError as error:
+            raise ValueError(f"{name} must be a comma-separated list of integers.") from error
+        if not values or len(set(values)) != len(values) or any(value < 2 or value > 8 for value in values):
+            raise ValueError(f"{name} must contain unique bitwidths in the range 2..8.")
+        return values
+
+    def prepare(self) -> None:
+        """Capture a separate RCO C4 stream before GSQ offloads the token embeddings."""
+        if self.prepared:
+            raise RuntimeError("RCO inline preparation was requested more than once.")
+
+        blocks = self.model.get_submodule(self.quantizer.block_modules)
+        if not blocks:
+            raise RuntimeError("RCO inline could not locate Gemma 4 decoder layers.")
+        first_block = blocks[0]
+        if any(parameter.device.type == "meta" for parameter in first_block.parameters()):
+            raise RuntimeError("Gemma 4 layer 0 must be resident before RCO inline calibration capture.")
+
+        collector = self._input_collector(
+            first_block,
+            cpu_offload=self.quantizer.cpu_offload_activations,
+        )
+        blocks[0] = collector
+        try:
+            with torch.no_grad():
+                for _, kwargs in self.data_loader:
+                    input_ids = kwargs["input_ids"].to(self.device)
+                    try:
+                        self.model(input_ids=input_ids)
+                    except self._forward_interrupt:
+                        pass
+        finally:
+            blocks[0] = collector.module
+
+        if not collector.input_args or len(collector.input_args) != len(self.data_loader):
+            raise RuntimeError(
+                "RCO inline input capture count does not match the C4 calibration sequence count."
+            )
+
+        for sample_index, (captured_args, captured_kwargs) in enumerate(
+            zip(collector.input_args, collector.input_kwargs)
+        ):
+            if not captured_args or not isinstance(captured_args[0], torch.Tensor):
+                raise RuntimeError(f"RCO inline captured invalid hidden states at sample {sample_index}.")
+            if "input_ids" not in captured_kwargs:
+                raise RuntimeError(f"RCO inline captured no input_ids at sample {sample_index}.")
+            hidden_states = captured_args[0].detach().to(device="cpu").contiguous()
+            input_ids = captured_kwargs["input_ids"].detach().to(device="cpu")
+            self.input_args.append((hidden_states,))
+            self.metadata.append(
+                self.quantizer._prepare_layer_metadata(input_ids, hidden_states)
+            )
+            self.shared_states.append({})
+
+        self.prepared = True
+        print(
+            f"[RCO INLINE] C4 input stream ready: sequences={len(self.input_args)} "
+            f"hidden_state_dtype={self.input_args[0][0].dtype}",
+            flush=True,
+        )
+
+    def process_layer(self, layer_id: int) -> None:
+        """Quantize the current GSQ layer's experts, replay 4-bit RCO, and restore GSQ modules."""
+        if not self.prepared or self.finalized:
+            raise RuntimeError("RCO inline runner is not prepared or has already been finalized.")
+        expected_layer = len(self.completed_layers)
+        if int(layer_id) != expected_layer:
+            raise RuntimeError(
+                f"RCO inline layer order mismatch: received {layer_id}, expected {expected_layer}."
+            )
+
+        block_name = f"{self.quantizer.block_modules}.{layer_id}"
+        block = self.model.get_submodule(block_name)
+        if any(parameter.device.type == "meta" for parameter in block.parameters()):
+            raise RuntimeError(
+                f"RCO inline layer {layer_id} was offloaded before its FastOBQ pass."
+            )
+
+        started = time.perf_counter()
+        original_experts = None
+        is_moe = bool(getattr(block, "enable_moe_block", False))
+        try:
+            if is_moe:
+                original_experts = block.experts
+                if not self._unfuse_block(block):
+                    raise RuntimeError(f"Could not unfuse resident Gemma 4 MoE layer {layer_id}.")
+
+                completed_experts = set()
+                if self.quantizer._rco_resume_enabled:
+                    completed_experts = self.quantizer._prepare_resumed_experts(
+                        block,
+                        layer_id,
+                        self.bitwidth_options,
+                        self.calibration_bitwidth,
+                        self.device,
+                    )
+
+                activation_cache = self.quantizer._capture_expert_activations(
+                    block,
+                    layer_id,
+                    self.input_args,
+                    self.metadata,
+                    self.shared_states,
+                    skip_expert_ids=completed_experts,
+                )
+                self.quantizer._quantize_cached_experts(
+                    block,
+                    layer_id,
+                    activation_cache,
+                    self.bitwidth_options,
+                    self.calibration_bitwidth,
+                    skip_expert_ids=completed_experts,
+                )
+
+            self.quantizer._replay_quantized_block(
+                block,
+                layer_id,
+                self.input_args,
+                self.metadata,
+                self.shared_states,
+            )
+        finally:
+            if original_experts is not None:
+                block.experts = original_experts
+
+        self.completed_layers.append(int(layer_id))
+        elapsed = time.perf_counter() - started
+        print(
+            f"[RCO INLINE] layer={layer_id + 1}/{self.wrapper.num_layers} "
+            f"kind={'moe' if is_moe else 'dense'} "
+            f"sequences_replayed={len(self.input_args)} elapsed={elapsed:.1f}s",
+            flush=True,
+        )
+
+    def finalize(self, success: bool) -> None:
+        """Write the RCO completion report only after every decoder layer was replayed."""
+        if self.finalized:
+            return
+        self.finalized = True
+
+        if not success:
+            print(
+                f"[RCO INLINE] GSQ exited without success; completed_layers={len(self.completed_layers)} "
+                f"of {self.wrapper.num_layers}. No PASS report was written.",
+                flush=True,
+            )
+            return
+
+        expected = list(range(self.wrapper.num_layers))
+        if self.completed_layers != expected:
+            raise RuntimeError(
+                "RCO inline did not process every GSQ layer: "
+                f"completed={self.completed_layers}, expected={expected}."
+            )
+        replayed_layers = sorted(
+            {
+                int(record["decoder_layer"])
+                for record in self.quantizer._rtn_replay_records
+            }
+        )
+        if replayed_layers != expected:
+            raise RuntimeError(
+                f"RCO inline replay report is incomplete: {replayed_layers}."
+            )
+
+        self.quantizer._write_rtn_fallback_report(
+            self.bitwidth_options,
+            self.calibration_bitwidth,
+        )
+        print(
+            f"[RCO INLINE] PASS layers={len(self.completed_layers)} "
+            f"replay_records={len(self.quantizer._rtn_replay_records)} "
+            f"database={self.database_dir}",
+            flush=True,
+        )
