@@ -683,6 +683,11 @@ def patch_gemma_sparse_expert_load(source: str) -> str:
 
 def patch_gumbel_backward_timing(source: str) -> str:
     """Reuse the forward Gumbel softmax and reduce scale gradients by group."""
+    if (
+        "ctx.save_for_backward(quant_logits, scales, soft_quant)" in source
+        and "ctx.groupsize = int(groupsize)" in source
+    ):
+        return source
     if "import os\n" not in source:
         source = source.replace("import torch\n", "import torch\nimport os\n", 1)
         if "import os\n" not in source:
