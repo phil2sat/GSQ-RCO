@@ -940,8 +940,9 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
 
-        # Keep grouped GEMM on the established global default. The CPU route
-        # grouping path below is separately restricted to Gumbel training.
+        # PROTECTED: preserve the established global grouped-GEMM behavior.
+        # DO NOT bind this switch to _gsq_run_grouping_active or the GPTQ phase gate.
+        # Only CPU route sorting is restricted to the Gumbel training phase.
         grouped_expert_gemm = os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1") == "1"
         if grouped_expert_gemm:
             # Bucket experts by the next power-of-two token capacity.
