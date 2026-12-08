@@ -329,7 +329,7 @@ run_stage "Build temporary GSQ reference model for global RCO Search" \
     --audit-dir "$GSQ_RUN_DIR/audit" \
     --output-dir "$RCO_INPUT_MODEL" \
     --num-layers "$NUM_LAYERS" \
-    --experts 128 --group-size "$RCO_GROUP_SIZE" --bits "$RCO_CALIBRATION_BITWIDTH"
+    --experts 128 --group-size "$RCO_GROUP_SIZE" --bits 4
 
 [[ -s "$RCO_INPUT_MODEL/gsq-rco-input.json" && -s "$RCO_INPUT_MODEL/model.safetensors.index.json" ]] || {
   echo "Temporary GSQ reference model is missing or incomplete: $RCO_INPUT_MODEL" >&2
@@ -339,7 +339,7 @@ run_stage "Build temporary GSQ reference model for global RCO Search" \
 run_stage "Global RCO exact-budget Search" bash "$ROOT/scripts/run_rco_search.sh"
 
 if [[ -s "$RCO_BUILD_DIR/config.json" && -s "$RCO_BUILD_DIR/model.safetensors.index.json" && "$RCO_RESUME" == "1" && "$FORCE" != "1" ]]; then
-  echo "[RCO BUILD] Reusing existing indexed output checkpoint: $RCO_BUILD_DIR"
+  run_stage "Rebuild RCO checkpoint from the latest global Search" env FORCE=1 bash "$ROOT/scripts/run_rco_build.sh"
 else
   run_stage "RCO Build from the GSQ reference model" bash "$ROOT/scripts/run_rco_build.sh"
 fi
