@@ -1541,7 +1541,7 @@ def patch_gsq_training_batching(source: str) -> str:
 
 
 def patch_gsq_batch_prefetch(source: str) -> str:
-    """Stage one quarter of training batches on the GPU and prefetch four-batch chunks."""
+    """Keep training inputs GPU-resident and prefetch batches that exceed the cache budget."""
     start = source.index("    def get_random_batch_indices(")
     end = source.index("    def average_grads(", start)
     current = source[start:end]
@@ -1644,6 +1644,24 @@ def patch_gsq_batch_prefetch(source: str) -> str:
             if batch_index >= prepared_batches
         ]
         if not remaining_ids:
+            # All batches are already resident; yield them instead of returning an empty epoch.
+            current_stream = torch.cuda.current_stream(device)
+            for batch_index in permutation:
+                start_index = batch_index * batch_size
+                batch = gpu_cache[start_index:start_index + batch_size]
+                batch.record_stream(current_stream)
+                self.model._gsq_active_batch_key = (
+                    "gsq_train_batch",
+                    source_storage,
+                    int(batch_index),
+                    tuple(x.shape[1:]),
+                    str(x.dtype),
+                )
+                try:
+                    yield batch
+                finally:
+                    self.model._gsq_active_batch_key = None
+            self.model._gsq_active_batch_key = None
             return
 
         chunk_size = max(
