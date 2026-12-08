@@ -629,24 +629,22 @@ def patch_gsq_main_progress(source: str) -> str:
             raise SystemExit("Could not locate GSQ per-layer GPT activation boundary for inline RCO.")
         source = source.replace(gpt_activation_anchor, rco_layer_block, 1)
 
-    # Flush the RCO report before GSQ hard-exits the Python process.
-    main_finally_anchor = "    finally:\n        try:\n            del train_loader\n"
-    main_finally_block = (
-        "    finally:\n"
-        "        if \"model\" in locals() and hasattr(model, \"rco_finalize_inline\"):\n"
-        "            try:\n"
-        "                model.rco_finalize_inline(success=(exit_code == 0))\n"
-        "            except Exception:\n"
-        "                exit_code = 1\n"
-        "                if GLOBAL_RANK == 0 and logger is not None:\n"
-        "                    logger.logger.exception(\"Inline RCO finalization failed.\")\n"
-        "        try:\n"
-        "            del train_loader\n"
+    # Write the RCO completion report before the GSQ process hard-exits.
+    main_cleanup_anchor = "            del train_loader\\n"
+    main_cleanup_block = (
+        "            if \"model\" in locals() and hasattr(model, \"rco_finalize_inline\"):\\n"
+        "                try:\\n"
+        "                    model.rco_finalize_inline(success=(exit_code == 0))\\n"
+        "                except Exception:\\n"
+        "                    exit_code = 1\\n"
+        "                    if GLOBAL_RANK == 0 and logger is not None:\\n"
+        "                        logger.logger.exception(\"Inline RCO finalization failed.\")\\n"
+        + main_cleanup_anchor
     )
     if "model.rco_finalize_inline(success=(exit_code == 0))" not in source:
-        if main_finally_anchor not in source:
-            raise SystemExit("Could not locate upstream main() finalization block for inline RCO.")
-        source = source.replace(main_finally_anchor, main_finally_block, 1)
+        if main_cleanup_anchor not in source:
+            raise SystemExit("Could not locate upstream main() loader cleanup for inline RCO.")
+        source = source.replace(main_cleanup_anchor, main_cleanup_block, 1)
 
     # Mark the layer complete immediately after the actual offload operation.
     completion_marker = 'if hasattr(model, "gsq_eta_finish_layer"):'
