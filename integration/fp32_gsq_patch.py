@@ -181,6 +181,204 @@ def _gsq_runtime_dtype():
     return source
 
 
+
+
+def patch_async_checkpoint_saving(source: str) -> str:
+    """Move checkpoint copies, compression, and disk I/O to a bounded writer thread."""
+    start = source.index("    def save_to_disc(")
+    end = source.index("    def save_attention_to_disc(", start)
+    current = source[start:end]
+    if "def _gsq_save_worker(self):" in source and "[GSQ_ASYNC_SAVE]" in current:
+        return source
+
+    methods = '''    def _gsq_ensure_save_worker(self):
+        import os
+        import queue
+        import threading
+
+        if getattr(self, "_gsq_save_queue", None) is not None:
+            return
+
+        queue_size = int(os.environ.get("GSQ_ASYNC_SAVE_QUEUE", "24"))
+        if queue_size < 1:
+            raise ValueError("GSQ_ASYNC_SAVE_QUEUE must be a positive integer")
+
+        self._gsq_save_queue = queue.Queue(maxsize=queue_size)
+        self._gsq_save_lock = threading.Lock()
+        self._gsq_save_pending = 0
+        self._gsq_save_error = None
+        self._gsq_save_thread = threading.Thread(
+            target=self._gsq_save_worker,
+            name="gsq-checkpoint-writer",
+            daemon=True,
+        )
+        self._gsq_save_thread.start()
+
+    def _gsq_save_worker(self):
+        import os
+        import threading
+        import time
+        import traceback
+
+        copy_enabled = (
+            torch.cuda.is_available()
+            and str(self.device).startswith("cuda")
+        )
+        copy_stream = (
+            torch.cuda.Stream(device=self.device) if copy_enabled else None
+        )
+
+        while True:
+            task = self._gsq_save_queue.get()
+            if task is None:
+                self._gsq_save_queue.task_done()
+                return
+
+            prefix, pairs, ready_event = task
+            started = time.perf_counter()
+            temporary_path = None
+            try:
+                cpu_pairs = []
+                if copy_enabled:
+                    with torch.cuda.stream(copy_stream):
+                        if ready_event is not None:
+                            copy_stream.wait_event(ready_event)
+
+                        for name, pair in pairs.items():
+                            weight_source = pair[0].detach()
+                            scale_source = (
+                                pair[1][0]
+                                if isinstance(pair[1], tuple)
+                                else pair[1]
+                            )
+                            scale_source = scale_source.detach()
+
+                            weight_cpu = torch.empty(
+                                tuple(weight_source.shape),
+                                dtype=weight_source.dtype,
+                                device="cpu",
+                                pin_memory=True,
+                            )
+                            scale_cpu = torch.empty(
+                                tuple(scale_source.shape),
+                                dtype=scale_source.dtype,
+                                device="cpu",
+                                pin_memory=True,
+                            )
+                            weight_cpu.copy_(weight_source, non_blocking=True)
+                            scale_cpu.copy_(scale_source, non_blocking=True)
+                            cpu_pairs.append((name, weight_cpu, scale_cpu))
+
+                        copy_done = torch.cuda.Event()
+                        copy_done.record(copy_stream)
+                    copy_done.synchronize()
+                else:
+                    for name, pair in pairs.items():
+                        scale_source = (
+                            pair[1][0]
+                            if isinstance(pair[1], tuple)
+                            else pair[1]
+                        )
+                        cpu_pairs.append((
+                            name,
+                            pair[0].detach().cpu(),
+                            scale_source.detach().cpu(),
+                        ))
+
+                os.makedirs(self.save_dir, exist_ok=True)
+                to_save = {}
+                for name, weight_cpu, scale_cpu in cpu_pairs:
+                    compressed = self._compress_weight(
+                        weight_cpu.contiguous(),
+                        scale_cpu.contiguous(),
+                    )
+                    base = f"{prefix}.{name}"
+                    to_save[base + ".weight_packed"] = compressed["weight_packed"]
+                    to_save[base + ".weight_scale"] = scale_cpu
+                    to_save[base + ".weight_shape"] = compressed["weight_shape"]
+
+                safe = prefix.replace(".", "_")
+                path = os.path.join(self.save_dir, f"{safe}.safetensors")
+                temporary_path = (
+                    f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+                )
+                safe_save_file(to_save, temporary_path)
+                os.replace(temporary_path, path)
+                temporary_path = None
+
+                print(
+                    "[GSQ_ASYNC_SAVE] "
+                    f"status=written prefix={prefix} "
+                    f"seconds={time.perf_counter() - started:.2f} "
+                    f"pending={self._gsq_save_pending}",
+                    flush=True,
+                )
+            except Exception as error:
+                with self._gsq_save_lock:
+                    if self._gsq_save_error is None:
+                        self._gsq_save_error = error
+                traceback.print_exc()
+            finally:
+                if temporary_path is not None:
+                    try:
+                        os.unlink(temporary_path)
+                    except OSError:
+                        pass
+                with self._gsq_save_lock:
+                    self._gsq_save_pending -= 1
+                self._gsq_save_queue.task_done()
+
+    def flush_pending_saves(self):
+        """Wait for all queued checkpoints and propagate writer failures."""
+        queue = getattr(self, "_gsq_save_queue", None)
+        if queue is None:
+            return
+
+        queue.join()
+        error = getattr(self, "_gsq_save_error", None)
+        if error is not None:
+            raise RuntimeError(
+                f"Background GSQ checkpoint writer failed: {error}"
+            ) from error
+
+        if self.rank == 0:
+            print("[GSQ_ASYNC_SAVE] status=flushed pending=0", flush=True)
+
+    def save_to_disc(self, pfx, pairs):
+        """Queue an immutable checkpoint snapshot without blocking model compute."""
+        self._gsq_ensure_save_worker()
+        if self._gsq_save_error is not None:
+            raise RuntimeError(
+                f"Background GSQ checkpoint writer failed: {self._gsq_save_error}"
+            ) from self._gsq_save_error
+
+        ready_event = None
+        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(self.device))
+
+        with self._gsq_save_lock:
+            self._gsq_save_pending += 1
+
+        try:
+            self._gsq_save_queue.put((pfx, pairs, ready_event))
+        except Exception:
+            with self._gsq_save_lock:
+                self._gsq_save_pending -= 1
+            raise
+
+        if self.rank == 0:
+            print(
+                "[GSQ_ASYNC_SAVE] "
+                f"status=queued prefix={pfx} "
+                f"pending={self._gsq_save_pending}",
+                flush=True,
+            )
+
+'''
+    return source[:start] + methods + source[end:]
+
+
 def patch_step_timing_base(source: str) -> str:
     start = source.index("    def calculate_mse(")
     end = source.index("    def forward_with_quantized(", start)
@@ -1573,6 +1771,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
         (root / "src" / "config.py", patch_config_dtype_env),
         (root / "src" / "models" / "base.py", patch_base_loading),
         (root / "src" / "models" / "base.py", patch_step_timing_base),
+        (root / "src" / "models" / "base.py", patch_async_checkpoint_saving),
         (root / "src" / "moe" / "router_cache.py", patch_router_cache),
         (root / "src" / "trainer.py", patch_step_timing_trainer),
         (root / "src" / "trainer.py", patch_gsq_training_batching),
