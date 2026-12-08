@@ -175,10 +175,16 @@ class GsqGpuFeedTests(unittest.TestCase):
         ast.parse(patched)
 
         self.assertIn("name=\"gsq-checkpoint-writer\"", patched)
-        self.assertIn("queue.Queue(maxsize=queue_size)", patched)
+        self.assertIn("queue.Queue()", patched)
+        self.assertNotIn("queue.Queue(maxsize=queue_size)", patched)
         self.assertIn("torch.cuda.Stream(device=self.device)", patched)
         self.assertIn("copy_stream.wait_event(ready_event)", patched)
+        self.assertIn("weight_source.record_stream(copy_stream)", patched)
         self.assertIn("non_blocking=True", patched)
+        self.assertIn("cpu_pairs, copy_done, staging_bytes, queued_at", patched)
+        self.assertIn("GSQ_ASYNC_SAVE_MAX_GIB", patched)
+        self.assertIn("def _gsq_apply_checkpoint_pairs(self, prefix, pairs):", patched)
+        self.assertIn("target.copy_(", patched)
         self.assertIn("safe_save_file(to_save, temporary_path)", patched)
         self.assertIn("os.replace(temporary_path, path)", patched)
         self.assertIn("def flush_pending_saves(self):", patched)
@@ -191,8 +197,21 @@ class GsqGpuFeedTests(unittest.TestCase):
             runtime_source,
         )
         adapter_source = self.read("integration/gsq_gemma4_a4b.py")
-        self.assertIn("self.flush_pending_saves()", adapter_source)
-        self.assertIn("layer boundary", adapter_source)
+        self.assertNotIn("self.flush_pending_saves()", adapter_source)
+        self.assertIn("_gsq_in_memory_saved_prefixes", adapter_source)
+        self.assertIn("status=loaded_from_memory", adapter_source)
+
+        installer_source = self.read("integration/install_gsq.py")
+        self.assertIn("model.get_layer_activations(gpt_all)", installer_source)
+        self.assertIn("model.flush_pending_saves()", installer_source)
+        self.assertLess(
+            installer_source.index("model.get_layer_activations(gpt_all)"),
+            installer_source.index("model.flush_pending_saves()"),
+        )
+        self.assertLess(
+            installer_source.index("model.flush_pending_saves()"),
+            installer_source.index("save_progress(config.training.checkpoint_dir, layer_idx"),
+        )
 
     def test_progress_loss_conversion_is_throttled(self) -> None:
         installer_source = self.read("integration/install_gsq.py")
