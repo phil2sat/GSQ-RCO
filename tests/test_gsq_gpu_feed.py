@@ -4,7 +4,10 @@ import ast
 import unittest
 from pathlib import Path
 
-from integration.fp32_gsq_patch import patch_gsq_batch_prefetch
+from integration.fp32_gsq_patch import (
+    patch_gsq_batch_prefetch,
+    patch_gsq_training_batching,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +77,32 @@ class GsqGpuFeedTests(unittest.TestCase):
         self.assertNotIn(
             "self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)",
             runtime_reference_patch,
+        )
+
+    def test_four_sample_gumbel_batching_is_installed_only_in_train_layer(self) -> None:
+        upstream = """class QuantizationTrainer:
+    def train_layer(self, layer_name, train_all, val_all, logging, layer_idx=None, num_layers=None):
+        num_samples = train_all['input'].shape[0]
+        batch_size = self.config.data.batch_size // self.world_size
+        num_training_steps = (num_samples + batch_size - 1) // batch_size
+        micro = max(1, self.config.training.device_microbatch_size)
+        return batch_size, micro, num_training_steps
+
+    def train_step(self, batch, temperature, scale, microbatch_size):
+        pass
+"""
+        patched = patch_gsq_training_batching(upstream)
+        ast.parse(patched)
+
+        self.assertIn('GSQ_TRAIN_BATCH_SIZE", "4"', patched)
+        self.assertIn('GSQ_TRAIN_MICROBATCH_SIZE", "4"', patched)
+        self.assertIn("[GSQ_TRAIN_BATCHING]", patched)
+        self.assertIn("micro = min(batch_size, requested_microbatch)", patched)
+
+        runtime_source = self.read("integration/fp32_gsq_patch.py")
+        self.assertIn(
+            '(root / "src" / "trainer.py", patch_gsq_training_batching)',
+            runtime_source,
         )
 
     def test_quarter_gpu_cache_and_four_batch_prefetch_are_installed(self) -> None:
