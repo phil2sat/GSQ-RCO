@@ -84,6 +84,7 @@ class RCOInlineRunner:
                 sys.path.insert(0, value)
 
         from common import to
+        self._to = to
         import quant.model_utils as model_utils
         from data import get_data
         from quant.gemma4_support import Gemma4Quantizer, patch_model_utils, unfuse_gemma4_block
@@ -304,8 +305,8 @@ class RCOInlineRunner:
                     sample_input_ids.append(input_ids)
                     try:
                         self.gsq_model(
-                            *to(input_args, device=self.device),
-                            **to(input_kwargs, device=self.device),
+                            *self._to(input_args, device=self.device),
+                            **self._to(input_kwargs, device=self.device),
                         )
                     except self._forward_interrupt:
                         pass
