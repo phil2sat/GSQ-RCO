@@ -38,6 +38,11 @@ if [[ -n "${GSQ_RUN_ID:-}" && "$GSQ_RESUME" != "1" ]]; then
 fi
 export GSQ_RESUME
 
+if [[ "${GSQ_STEP_TIMING:-0}" == "1" ]]; then
+  echo "[GSQ] WARNING: GSQ_STEP_TIMING=1 inserts per-phase torch.cuda.synchronize() calls." >&2
+  echo "[GSQ] WARNING: On the GFX900 host this slowed layer 0 from ~80 min to ~11 h. Do not use it for real runs." >&2
+fi
+
 mkdir -p "$GSQ_CHECKPOINT_DIR" "$GSQ_LOG_DIR" "$GSQ_ACT_CACHE_DIR"
 python "$ROOT/integration/preflight.py" --model "$MODEL" --mode gsq
 
