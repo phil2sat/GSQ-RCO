@@ -31,8 +31,8 @@ DTYPE = torch.bfloat16
 ATOL = float(os.environ.get("GSQ_EQUIVALENCE_ATOL", "0.05"))
 RTOL = float(os.environ.get("GSQ_EQUIVALENCE_RTOL", "0.05"))
 NUM_EXPERTS = 8
-HIDDEN_SIZE = 32
-INTERMEDIATE_SIZE = 48
+HIDDEN_SIZE = 128
+INTERMEDIATE_SIZE = 256
 TOP_K = 2
 
 
