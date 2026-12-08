@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from integration.fp32_gsq_patch import (
+    patch_async_checkpoint_saving,
     patch_gsq_batch_prefetch,
     patch_gsq_training_batching,
 )
@@ -133,6 +134,49 @@ class GsqGpuFeedTests(unittest.TestCase):
 
         runtime_source = self.read("integration/fp32_gsq_patch.py")
         self.assertIn("(root / " + '"src" / "trainer.py", patch_gsq_batch_prefetch)', runtime_source)
+
+    def test_checkpoint_compression_and_disk_io_run_in_a_background_worker(self) -> None:
+        upstream = """class BaseModelWrapper:
+    def save_to_disc(self, pfx, pairs):
+        os.makedirs(self.save_dir, exist_ok=True)
+        to_save = {}
+        for name, pair in pairs.items():
+            scale = pair[1][0] if isinstance(pair[1], tuple) else pair[1]
+            scale_cpu = scale.detach().cpu()
+            compressed = self._compress_weight(pair[0].detach().cpu(), scale_cpu)
+            base = f"{pfx}.{name}"
+            to_save[base + ".weight_packed"] = compressed["weight_packed"]
+            to_save[base + ".weight_scale"] = scale_cpu
+            to_save[base + ".weight_shape"] = compressed["weight_shape"]
+        safe = pfx.replace(".", "_")
+        path = os.path.join(self.save_dir, f"{safe}.safetensors")
+        safe_save_file(to_save, path)
+
+    def save_attention_to_disc(self, pfx):
+        pass
+"""
+        patched = patch_async_checkpoint_saving(upstream)
+        ast.parse(patched)
+
+        self.assertIn("name=\"gsq-checkpoint-writer\"", patched)
+        self.assertIn("queue.Queue(maxsize=queue_size)", patched)
+        self.assertIn("torch.cuda.Stream(device=self.device)", patched)
+        self.assertIn("copy_stream.wait_event(ready_event)", patched)
+        self.assertIn("non_blocking=True", patched)
+        self.assertIn("safe_save_file(to_save, temporary_path)", patched)
+        self.assertIn("os.replace(temporary_path, path)", patched)
+        self.assertIn("def flush_pending_saves(self):", patched)
+        self.assertIn("queue.join()", patched)
+        self.assertIn("[GSQ_ASYNC_SAVE]", patched)
+
+        runtime_source = self.read("integration/fp32_gsq_patch.py")
+        self.assertIn(
+            '(root / "src" / "models" / "base.py", patch_async_checkpoint_saving)',
+            runtime_source,
+        )
+        adapter_source = self.read("integration/gsq_gemma4_a4b.py")
+        self.assertIn("self.flush_pending_saves()", adapter_source)
+        self.assertIn("layer boundary", adapter_source)
 
     def test_progress_loss_conversion_is_throttled(self) -> None:
         installer_source = self.read("integration/install_gsq.py")
