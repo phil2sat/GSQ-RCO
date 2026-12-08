@@ -138,7 +138,7 @@ elif [[ "$REUSE_GSQ" == "1" || "$RESUME" == "1" ]]; then
 else
   RCO_RESUME=0
 fi
-export GSQ_RESUME RCO_RESUME
+export GSQ_RESUME RCO_RESUME FORCE
 
 if [[ "$REUSE_GSQ" == "1" && -z "$GSQ_RUN_ID" ]]; then
   GSQ_RUN_ID="$(python - "$GSQ_CHECKPOINT_DIR" "$NUM_LAYERS" <<'PY'
@@ -248,7 +248,16 @@ export CLEAN_GSQ_RCO_INPUT
 
 if [[ "$FORCE" == "1" ]]; then
   RCO_DATABASE_DIR="$RCO_SAVE_DIR/$MODEL_NAME/4bit"
-  for target in "$RCO_DATABASE_DIR" "$RCO_SEARCH_DIR" "$RCO_BUILD_DIR" "$RCO_INPUT_MODEL" "$GGUF_OUTPUT_DIR"; do
+  FORCE_TARGETS=(
+    "$RCO_DATABASE_DIR"
+    "$RCO_SEARCH_DIR"
+    "$RCO_BUILD_DIR"
+    "$GGUF_OUTPUT_DIR"
+  )
+  if [[ -z "${RCO_GSQ_INPUT_DIR:-}" ]]; then
+    FORCE_TARGETS+=("$RCO_INPUT_MODEL")
+  fi
+  for target in "${FORCE_TARGETS[@]}"; do
     case "$target" in
       ""|"/"|"$ROOT"|"$MODEL"|"$GSQ_CHECKPOINT_DIR"|"$GSQ_RUNTIME")
         echo "Refusing to remove unsafe force target: $target" >&2
