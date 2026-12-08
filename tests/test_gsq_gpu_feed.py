@@ -138,8 +138,11 @@ class GsqGpuFeedTests(unittest.TestCase):
         installer_source = self.read("integration/install_gsq.py")
 
         self.assertIn("completed_steps % step_report_interval == 0", installer_source)
-        self.assertIn('detail=f"loss={float(loss):.2e}"', installer_source)
-        self.assertIn("else:\n                        training_progress.update(completed_steps)", installer_source)
+        self.assertIn('f"updates={completed_steps}/{steps_per_epoch} "', installer_source)
+        self.assertIn("completed_samples = min(", installer_source)
+        self.assertIn('unit="samples"', installer_source)
+        self.assertIn('"sample/s"', installer_source)
+        self.assertIn("else:\n                        training_progress.update(completed_samples)", installer_source)
 
     def test_grouped_gemm_remains_global_and_cpu_grouping_remains_run_only(self) -> None:
         patch_source = self.read("integration/fp32_gsq_patch.py")
