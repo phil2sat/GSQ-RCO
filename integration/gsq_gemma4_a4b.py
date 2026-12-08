@@ -568,31 +568,50 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 )
 
         hidden_batches, route_batches = calibration_cache
+
+        def _accumulate(expert_input):
+            gate_output = F.linear(expert_input, linears["gate_proj"].weight)
+            up_output = F.linear(expert_input, linears["up_proj"].weight)
+            activated = layer.experts.act_fn(gate_output) * up_output
+            down_output = F.linear(activated, linears["down_proj"].weight)
+            handles["gate_proj"].add_batch(expert_input, gate_output)
+            handles["up_proj"].add_batch(expert_input, up_output)
+            handles["down_proj"].add_batch(activated, down_output)
+
         routed_tokens = 0
         for hidden_cpu, routes_cpu in zip(hidden_batches, route_batches):
             selected = (routes_cpu == expert_id).any(dim=-1).nonzero(as_tuple=True)[0]
             if selected.numel() == 0:
                 continue
-            expert_input = hidden_cpu.index_select(0, selected).to(self.device)
-            gate_output = F.linear(
-                expert_input, linears["gate_proj"].weight
-            )
-            up_output = F.linear(
-                expert_input, linears["up_proj"].weight
-            )
-            activated = layer.experts.act_fn(gate_output) * up_output
-            down_output = F.linear(
-                activated, linears["down_proj"].weight
-            )
-            handles["gate_proj"].add_batch(expert_input, gate_output)
-            handles["up_proj"].add_batch(expert_input, up_output)
-            handles["down_proj"].add_batch(activated, down_output)
+            _accumulate(hidden_cpu.index_select(0, selected).to(self.device))
             routed_tokens += int(selected.numel())
 
         if routed_tokens == 0:
-            raise RuntimeError(
-                f"Expert {expert_id} received no calibration tokens. "
-                "Increase data.num_samples or change the official GSQ calibration dataset."
+            # Dead/rarely-used expert: the router never selects it for any
+            # calibration token. Fall back to unrouted layer-input statistics
+            # so GPTQ gets a valid, non-degenerate Hessian instead of aborting
+            # the whole multi-day run. The expert is not used on this data, so
+            # its Gumbel refinement is a no-op and it keeps its GPTQ init.
+            fallback_limit = int(
+                os.environ.get("GSQ_DEAD_EXPERT_FALLBACK_TOKENS", "4096")
+            )
+            fallback_tokens = 0
+            for hidden_cpu in hidden_batches:
+                if fallback_tokens >= fallback_limit:
+                    break
+                take = min(hidden_cpu.shape[0], fallback_limit - fallback_tokens)
+                _accumulate(hidden_cpu[:take].to(self.device))
+                fallback_tokens += take
+            if fallback_tokens == 0:
+                raise RuntimeError(
+                    f"Expert {expert_id} received no calibration tokens and no "
+                    "fallback tokens are available (empty calibration cache)."
+                )
+            print(
+                f"[GSQ] WARNING Layer {self.current_layer_idx + 1} Expert "
+                f"{expert_id}: 0 routed calibration tokens; using "
+                f"{fallback_tokens} unrouted tokens for the GPTQ Hessian.",
+                flush=True,
             )
 
         gptq_losses = []
