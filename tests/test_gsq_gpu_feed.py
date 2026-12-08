@@ -204,13 +204,19 @@ class GsqGpuFeedTests(unittest.TestCase):
         installer_source = self.read("integration/install_gsq.py")
         self.assertIn("model.get_layer_activations(gpt_all)", installer_source)
         self.assertIn("model.flush_pending_saves()", installer_source)
+        progress_patch_start = installer_source.index("    progress_after_gpt =")
+        progress_patch_end = installer_source.index(
+            "    if progress_after_gpt not in source:",
+            progress_patch_start,
+        )
+        progress_patch = installer_source[progress_patch_start:progress_patch_end]
         self.assertLess(
-            installer_source.index("model.get_layer_activations(gpt_all)"),
-            installer_source.index("model.flush_pending_saves()"),
+            progress_patch.index("model.get_layer_activations(gpt_all)"),
+            progress_patch.index("model.flush_pending_saves()"),
         )
         self.assertLess(
-            installer_source.index("model.flush_pending_saves()"),
-            installer_source.index("save_progress(config.training.checkpoint_dir, layer_idx"),
+            progress_patch.index("model.flush_pending_saves()"),
+            progress_patch.index("save_progress(config.training.checkpoint_dir, layer_idx"),
         )
 
     def test_progress_loss_conversion_is_throttled(self) -> None:
