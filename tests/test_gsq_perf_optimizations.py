@@ -59,6 +59,11 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("up_gemm", method)
         self.assertIn("down_gemm", method)
         self.assertIn("tokens_per_expert", method)
+        self.assertIn("total_wall_ms", method)
+        self.assertIn("_host_ms", method)
+        self.assertIn(".detach().cpu().tolist()", method)
+        self.assertNotIn(".item()", method)
+        self.assertNotIn(".synchronize()", method)
         self.assertIn('os.environ.get("GSQ_STEP_TIMING", "0")', method)
         self.assertEqual(patch_gemma_expert_moe_timing(patched), patched)
 
@@ -71,7 +76,9 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("[GSQ_REFERENCE_TIMING]", patched)
         self.assertIn('report("hit")', patched)
         self.assertIn('report("miss")', patched)
-        self.assertIn('f"{name}_ms=', patched)
+        self.assertIn('f"{name}_host_ms=', patched)
+        self.assertIn("total_wall_ms", patched)
+        self.assertNotIn("def synchronize()", patched)
         self.assertIn('"dense_mlp", "dense_norm", "expert_moe"', patched)
         self.assertEqual(patch_gemma_reference_timing(patched), patched)
 
