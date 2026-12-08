@@ -1,7 +1,7 @@
 """Hardware equivalence tests for the grouped Gemma expert GEMM path.
 
 Run on the target ROCm/CUDA device with:
-    GSQ_RUN_GROUPED_EQUIVALENCE=1 python -m unittest tests.test_grouped_expert_equivalence -v
+    GSQ_RUN_GROUPED_EQUIVALENCE=1 python -m unittest discover -s tests -p test_grouped_expert_equivalence.py -v
 
 The test deliberately uses BF16 and compares the patched production method against
 its existing per-expert fallback. It does not enable profiling or modify training.
@@ -256,13 +256,19 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
         if not torch.cuda.is_available():
             self.fail("A CUDA/HIP device is required for grouped GEMM equivalence.")
         original_flag = os.environ.get("GSQ_GROUPED_EXPERT_GEMM")
+        original_timing = os.environ.get("GSQ_STEP_TIMING")
         try:
+            os.environ["GSQ_STEP_TIMING"] = "0"
             self._run_equivalence_suite()
         finally:
             if original_flag is None:
                 os.environ.pop("GSQ_GROUPED_EXPERT_GEMM", None)
             else:
                 os.environ["GSQ_GROUPED_EXPERT_GEMM"] = original_flag
+            if original_timing is None:
+                os.environ.pop("GSQ_STEP_TIMING", None)
+            else:
+                os.environ["GSQ_STEP_TIMING"] = original_timing
 
     def _run_equivalence_suite(self):
         for token_count, seed in ((37, 1701), (64, 1702), (19, 1703)):
