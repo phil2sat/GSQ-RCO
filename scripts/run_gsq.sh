@@ -13,13 +13,24 @@ GSQ_DTYPE="$(printf '%s' "$GSQ_DTYPE" | tr '[:upper:]' '[:lower:]')"
 case "$GSQ_DTYPE" in
   fp32|float32) GSQ_DTYPE=fp32 ;;
   bf16|bfloat16) GSQ_DTYPE=bf16 ;;
-  fp16|float16) GSQ_DTYPE=fp16 ;;
+  fp16|float16)
+    echo "FP16 is disabled for this GSQ/RCO pipeline; use bf16 or fp32." >&2
+    exit 2
+    ;;
   *)
-    echo "GSQ_DTYPE must be one of fp32, bf16, or fp16; got: $GSQ_DTYPE" >&2
+    echo "GSQ_DTYPE must be one of fp32 or bf16; got: $GSQ_DTYPE" >&2
     exit 2
     ;;
 esac
 export GSQ_DTYPE
+
+export GSQ_RCO_ROOT="${GSQ_RCO_ROOT:-$ROOT}"
+export RCO_ROOT="${RCO_ROOT:-$ROOT/vendor/RCO}"
+export RCO_INLINE_GSQ="${RCO_INLINE_GSQ:-0}"
+if [[ "$RCO_INLINE_GSQ" != "0" && "$RCO_INLINE_GSQ" != "1" ]]; then
+  echo "RCO_INLINE_GSQ must be 0 or 1." >&2
+  exit 2
+fi
 
 export GSQ_RUNTIME="${GSQ_RUNTIME:-/server/models/gemma4-gsq-rco}"
 export GSQ_MODEL_NAME="$MODEL"
@@ -32,8 +43,8 @@ if [[ "$GSQ_RESUME" != "0" && "$GSQ_RESUME" != "1" ]]; then
   echo "GSQ_RESUME must be 0 or 1, got: $GSQ_RESUME" >&2
   exit 2
 fi
-if [[ -n "${GSQ_RUN_ID:-}" && "$GSQ_RESUME" != "1" ]]; then
-  echo "GSQ_RUN_ID requires GSQ_RESUME=1." >&2
+if [[ -n "${GSQ_RUN_ID:-}" && "$GSQ_RESUME" != "1" && -s "$GSQ_CHECKPOINT_DIR/$GSQ_RUN_ID/progress.json" ]]; then
+  echo "GSQ_RUN_ID already exists; use GSQ_RESUME=1 or choose a new run ID." >&2
   exit 2
 fi
 export GSQ_RESUME
@@ -45,6 +56,16 @@ GSQ="$ROOT/vendor/GSQ"
 if [[ ! -f "$GSQ/src/models/gemma4.py" || ! -f "$GSQ/main.py" || ! -f "$GSQ/save_model.py" ]]; then
   echo "Missing or incomplete GSQ checkout. Run: bash bootstrap.sh" >&2
   exit 2
+fi
+
+if [[ "$RCO_INLINE_GSQ" == "1" ]]; then
+  if [[ ! -f "$RCO_ROOT/run_quantize.py" || ! -f "$RCO_ROOT/src/quant/quantizer.py" ]]; then
+    echo "Missing or incomplete RCO checkout: $RCO_ROOT. Run: bash bootstrap.sh" >&2
+    exit 2
+  fi
+  python "$ROOT/integration/install_rco.py" \
+    --rco "$RCO_ROOT" \
+    --adapter "$ROOT/integration/rco_gemma4.py"
 fi
 
 python "$ROOT/integration/install_gsq.py" \
@@ -99,8 +120,9 @@ fi
 printf '[GSQ] model=%s\n' "$MODEL"
 printf '[GSQ] dtype=%s\n' "$GSQ_DTYPE"
 printf '[GSQ] checkpoint_dir=%s\n' "$GSQ_CHECKPOINT_DIR"
-printf '[GSQ] max_layers=%s resume=%s\n' "${GSQ_MAX_LAYERS:-all}" "$GSQ_RESUME"
+printf '[GSQ] max_layers=%s resume=%s run_id=%s\n' "${GSQ_MAX_LAYERS:-all}" "$GSQ_RESUME" "${GSQ_RUN_ID:-auto}"
+printf '[GSQ] inline_rco=%s rco_root=%s\n' "$RCO_INLINE_GSQ" "$RCO_ROOT"
 
 cd "$GSQ"
 python main.py "${ARGS[@]}"
-printf '\n[GSQ] Quantization completed. This launcher runs GSQ only.\n'
+printf '\n[GSQ] Quantization and configured layer hooks completed.\n'
