@@ -679,6 +679,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self._reference_cache.clear()
         self._reference_cache_bytes = 0
         self._reference_cache_full_warned = False
+        self._gsq_reference_cache_gpu_logged = False
 
     def _compute_reference_parts(self, layer, batch):
         dense_output = self._dense_mlp(layer, batch, None)
