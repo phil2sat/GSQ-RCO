@@ -551,14 +551,32 @@ def patch_gsq_main_progress(source: str) -> str:
         if count != 1:
             raise SystemExit("Could not locate the upstream throughput report call.")
 
-    # A layer is complete only after activation refresh and model offload have finished.
-    save_block = '''                    save_progress(config.training.checkpoint_dir, layer_idx,
+    # Checkpoint writes run during layer activation propagation. Mark a layer resumable
+    # only after the writer has atomically committed every queued shard.
+    progress_block = '''                if GLOBAL_RANK == 0:
+                    report_pipeline("Writing progress.json (resume state)")
+                    save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
-                    report_layer_complete(layer_idx, progress_total_layers)'''
-    plain_save_block = '''                    save_progress(config.training.checkpoint_dir, layer_idx,
-                                  run_id=run_id, wandb_run_id=wandb_run_id)'''
-    if save_block in source:
-        source = source.replace(save_block, plain_save_block, 1)
+'''
+    if progress_block not in source:
+        raise SystemExit("Could not locate the upstream progress.json write block.")
+    source = source.replace(progress_block, "", 1)
+
+    gpt_activation_anchor = "            model.get_layer_activations(gpt_all)\\n"
+    progress_after_gpt = '''            model.get_layer_activations(gpt_all)
+
+            if needs_training and not is_already_done:
+                if hasattr(model, "flush_pending_saves"):
+                    model.flush_pending_saves()
+                if GLOBAL_RANK == 0:
+                    report_pipeline("Writing progress.json (resume state)")
+                    save_progress(config.training.checkpoint_dir, layer_idx,
+                                  run_id=run_id, wandb_run_id=wandb_run_id)
+'''
+    if progress_after_gpt not in source:
+        if gpt_activation_anchor not in source:
+            raise SystemExit("Could not locate the GPTQ activation refresh boundary.")
+        source = source.replace(gpt_activation_anchor, progress_after_gpt, 1)
 
     # Mark the layer complete immediately after the actual offload operation.
     completion_marker = 'if hasattr(model, "gsq_eta_finish_layer"):'
