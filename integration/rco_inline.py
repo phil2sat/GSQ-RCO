@@ -211,8 +211,28 @@ class RCOInlineRunner:
             hidden_states = captured_args[0].detach().to(device="cpu").contiguous()
             input_ids = captured_kwargs["input_ids"].detach().to(device="cpu")
             self.input_args.append((hidden_states,))
+            metadata = self.quantizer._prepare_layer_metadata(
+                input_ids.to(self.device),
+                hidden_states.to(self.device),
+            )
+            position_ids, position_embeddings, attention_masks, per_layer_inputs = metadata
             self.metadata.append(
-                self.quantizer._prepare_layer_metadata(input_ids, hidden_states)
+                {
+                    "position_ids": position_ids.detach().cpu(),
+                    "position_embeddings": {
+                        key: tuple(value.detach().cpu() for value in pair)
+                        for key, pair in position_embeddings.items()
+                    },
+                    "attention_masks": {
+                        key: value.detach().cpu() if value is not None else None
+                        for key, value in attention_masks.items()
+                    },
+                    "per_layer_inputs": (
+                        per_layer_inputs.detach().cpu()
+                        if per_layer_inputs is not None
+                        else None
+                    ),
+                }
             )
             self.shared_states.append({})
 
