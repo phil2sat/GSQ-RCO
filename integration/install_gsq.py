@@ -630,15 +630,15 @@ def patch_gsq_main_progress(source: str) -> str:
         source = source.replace(gpt_activation_anchor, rco_layer_block, 1)
 
     # Write the RCO completion report before the GSQ process hard-exits.
-    main_cleanup_anchor = "            del train_loader\\n"
+    main_cleanup_anchor = "            del train_loader\n"
     main_cleanup_block = (
-        "            if \"model\" in locals() and hasattr(model, \"rco_finalize_inline\"):\\n"
-        "                try:\\n"
-        "                    model.rco_finalize_inline(success=(exit_code == 0))\\n"
-        "                except Exception:\\n"
-        "                    exit_code = 1\\n"
-        "                    if GLOBAL_RANK == 0 and logger is not None:\\n"
-        "                        logger.logger.exception(\"Inline RCO finalization failed.\")\\n"
+        "            if \"model\" in locals() and hasattr(model, \"rco_finalize_inline\"):\n"
+        "                try:\n"
+        "                    model.rco_finalize_inline(success=(exit_code == 0))\n"
+        "                except Exception:\n"
+        "                    exit_code = 1\n"
+        "                    if GLOBAL_RANK == 0 and logger is not None:\n"
+        "                        logger.logger.exception(\"Inline RCO finalization failed.\")\n"
         + main_cleanup_anchor
     )
     if "model.rco_finalize_inline(success=(exit_code == 0))" not in source:
