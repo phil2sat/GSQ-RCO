@@ -125,9 +125,10 @@ class RCOInlineRunner:
         self.quantizer._rtn_max_layers = None
         self.quantizer._rco_experts_completed = 0
         self.quantizer._rco_experts_started = time.perf_counter()
+        rco_blocks = self.quantizer._get_submodule(self.quantizer.block_modules)
         self.quantizer._rco_experts_total = sum(
-            int(getattr(layer, "enable_moe_block", False)) * self.wrapper.num_experts
-            for layer in self.wrapper.model.model.language_model.layers
+            int(bool(getattr(layer, "enable_moe_block", False))) * self.wrapper.num_experts
+            for layer in rco_blocks
         )
         self.input_args: list[tuple[torch.Tensor, ...]] = []
         self.metadata: list[dict] = []
@@ -173,12 +174,42 @@ class RCOInlineRunner:
         if self.prepared:
             raise RuntimeError("RCO inline preparation was requested more than once.")
 
-        blocks = self.model.get_submodule(self.quantizer.block_modules)
+        blocks = self.quantizer._get_submodule(self.quantizer.block_modules)
         if not blocks:
             raise RuntimeError("RCO inline could not locate Gemma 4 decoder layers.")
         first_block = blocks[0]
         if any(parameter.device.type == "meta" for parameter in first_block.parameters()):
             raise RuntimeError("Gemma 4 layer 0 must be resident before RCO inline calibration capture.")
+
+        language_model = self.quantizer._language_model()
+        pre_block_names = list(self.quantizer.pre_block_modules)
+        pre_block_names.append("model.language_model.rotary_emb")
+        if getattr(language_model, "hidden_size_per_layer_input", 0):
+            pre_block_names.extend(
+                [
+                    "model.language_model.embed_tokens_per_layer",
+                    "model.language_model.per_layer_model_projection",
+                    "model.language_model.per_layer_projection_norm",
+                ]
+            )
+        pre_blocks = []
+        for name in dict.fromkeys(pre_block_names):
+            try:
+                pre_blocks.append(self.quantizer._get_submodule(name))
+            except AttributeError:
+                if name in self.quantizer.pre_block_modules:
+                    raise
+        for module in pre_blocks:
+            module.to(self.device)
+
+        config_objects = [self.model.config]
+        text_config = getattr(self.model.config, "text_config", None)
+        if text_config is not None:
+            config_objects.append(text_config)
+        cache_values = [(cfg, getattr(cfg, "use_cache", None)) for cfg in config_objects]
+        for cfg, value in cache_values:
+            if value is not None:
+                cfg.use_cache = False
 
         collector = self._input_collector(
             first_block,
@@ -188,15 +219,23 @@ class RCOInlineRunner:
         sample_input_ids = []
         try:
             with torch.no_grad():
-                for _, kwargs in self.data_loader:
-                    input_ids = kwargs["input_ids"].to(self.device)
-                    sample_input_ids.append(input_ids.detach().cpu())
+                for input_args, input_kwargs in self.data_loader:
+                    if "input_ids" not in input_kwargs:
+                        raise ValueError("Gemma 4 RCO inline calibration requires input_ids.")
+                    input_ids = input_kwargs["input_ids"].detach().cpu()
+                    sample_input_ids.append(input_ids)
                     try:
-                        self.model(input_ids=input_ids)
+                        self.model(
+                            *self.quantizer._move_to_device(input_args, self.device),
+                            **self.quantizer._move_to_device(input_kwargs, self.device),
+                        )
                     except self._forward_interrupt:
                         pass
         finally:
             blocks[0] = collector.module
+            for cfg, value in cache_values:
+                if value is not None:
+                    cfg.use_cache = value
 
         if (
             not collector.input_args
