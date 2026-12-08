@@ -127,9 +127,13 @@ class RCOInlineRunner:
         self.quantizer._rco_experts_completed = 0
         self.quantizer._rco_experts_started = time.perf_counter()
         rco_blocks = self.quantizer._get_submodule(self.quantizer.block_modules)
-        self.quantizer._rco_experts_total = sum(
-            int(bool(getattr(layer, "enable_moe_block", False))) * self.wrapper.num_experts
-            for layer in rco_blocks
+        self.quantizer._rco_expert_layers = [
+            index
+            for index, layer in enumerate(rco_blocks)
+            if bool(getattr(layer, "enable_moe_block", False))
+        ]
+        self.quantizer._rco_experts_total = (
+            len(self.quantizer._rco_expert_layers) * self.wrapper.num_experts
         )
         self.input_args: list[tuple[torch.Tensor, ...]] = []
         self.metadata: list[dict] = []
