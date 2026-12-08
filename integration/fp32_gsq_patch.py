@@ -688,7 +688,6 @@ def patch_gumbel_backward_timing(source: str) -> str:
         if "import os\n" not in source:
             raise RuntimeError("Gumbel quantizer os import anchor not found")
 
-    # Pass the configured group size into the custom autograd function.
     source = _replace_once(
         source,
         "        self.bits = bits\n",
@@ -714,8 +713,6 @@ def patch_gumbel_backward_timing(source: str) -> str:
         "Gumbel autograd group-size context",
     )
 
-    # Save the exact forward softmax result instead of regenerating its RNG state
-    # and recomputing the same Gumbel-softmax tensor during backward.
     if "ctx.save_for_backward(quant_logits, scales, soft_quant)" not in source:
         source = _replace_once(
             source,
@@ -785,9 +782,9 @@ def patch_gumbel_backward_timing(source: str) -> str:
 
     if "GSQ_QUANT_BACKWARD_TIMING" not in source:
         start = source.index("    def backward(ctx, grad_output):")
-        end_marker = "        return grad_quant_logits.float(), grad_scales, None, None, None, None, None, None, None, None"
-        end = source.index(end_marker, start)
-        method = source[start:end]
+        return_anchor = "        return grad_quant_logits.float(), grad_scales,"
+        return_index = source.index(return_anchor, start)
+        method = source[start:return_index]
 
         method = method.replace(
             "    def backward(ctx, grad_output):\n",
@@ -837,9 +834,8 @@ def patch_gumbel_backward_timing(source: str) -> str:
             "                flush=True,\n"
             "            )\n"
         )
-        source = source[:start] + method + source[end:]
+        source = source[:start] + method + source[return_index:]
 
-    # The custom backward now receives one extra, non-differentiable argument.
     source = _replace_once(
         source,
         "        return grad_quant_logits.float(), grad_scales, None, None, None, None, None, None, None\n",
@@ -847,6 +843,8 @@ def patch_gumbel_backward_timing(source: str) -> str:
         "Gumbel backward return arity",
     )
     return source
+
+
 def patch_rco_search_deltas(source: str) -> str:
     replacements = (
         (
