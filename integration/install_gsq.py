@@ -562,7 +562,7 @@ def patch_gsq_main_progress(source: str) -> str:
         raise SystemExit("Could not locate the upstream progress.json write block.")
     source = source.replace(progress_block, "", 1)
 
-    gpt_activation_anchor = "            model.get_layer_activations(gpt_all)\\n"
+    gpt_activation_anchor = "            model.get_layer_activations(gpt_all)"
     progress_after_gpt = '''            model.get_layer_activations(gpt_all)
 
             if needs_training and not is_already_done:
