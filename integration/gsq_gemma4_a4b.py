@@ -8,6 +8,7 @@ adapts model traversal, routing, calibration, and fused-checkpoint I/O.
 from __future__ import annotations
 
 import gc
+import hashlib
 import os
 import re
 import time
@@ -48,6 +49,10 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self._gpt_shared_state_queue = None
         self._gpt_shared_state_cursor = 0
         self._expert_calibration_cache = None
+        self._reference_cache = {}
+        self._reference_cache_bytes = 0
+        self._reference_cache_full_warned = False
+        self._reference_cache_verified = 0
         hidden_size = int(getattr(cfg, "hidden_size", 0) or 0)
         expert_intermediate_size = int(self.fused_expert_intermediate_size or 0)
         expert_work_units = max(1, 3 * hidden_size * max(1, expert_intermediate_size))
@@ -637,6 +642,102 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         del handles, linears
         return sum(gptq_losses) / len(gptq_losses) if gptq_losses else None
 
+    # ------------------------------------------------------------------
+    # Reference cache for single-expert Gumbel training.
+    #
+    # In the single-expert loss, everything except the trained expert (dense
+    # MLP, router, the sum over all experts with their original weights) is a
+    # constant that depends only on the calibration sample. It was recomputed
+    # for every step of every expert (~78 % of the step time). It is computed
+    # once per sample and layer, kept in host RAM, and copied to the GPU.
+    # Disable with GSQ_REFERENCE_CACHE=0; cap with GSQ_REFERENCE_CACHE_GB.
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _reference_cache_enabled():
+        return os.environ.get("GSQ_REFERENCE_CACHE", "1") != "0"
+
+    def _reference_cache_key(self, batch):
+        sample = batch.detach().reshape(-1)[::997].float().cpu().numpy().tobytes()
+        digest = hashlib.blake2b(sample, digest_size=16).hexdigest()
+        return (self.current_layer_idx, tuple(batch.shape), str(batch.dtype), digest)
+
+    def _reference_cache_clear(self):
+        self._reference_cache.clear()
+        self._reference_cache_bytes = 0
+        self._reference_cache_full_warned = False
+
+    def _compute_reference_parts(self, layer, batch):
+        dense_output = self._dense_mlp(layer, batch, None)
+        dense_output = layer.post_feedforward_layernorm_1(dense_output)
+        base_sum, expert_input, top_weights, top_indices = self._expert_moe(
+            layer, batch, None, return_components=True
+        )
+        return dense_output, base_sum, expert_input, top_weights, top_indices
+
+    def _reference_from_parts(self, layer, batch, dense_output, base_sum):
+        reference_expert = layer.post_feedforward_layernorm_2(base_sum).reshape_as(batch)
+        return (
+            batch + layer.post_feedforward_layernorm(dense_output + reference_expert)
+        ) * layer.layer_scalar
+
+    def _single_expert_reference(self, layer, batch):
+        """Return (dense_output, base_sum, expert_input, top_weights,
+        top_indices, reference) for the original, unquantized layer."""
+        with torch.no_grad():
+            if not self._reference_cache_enabled():
+                parts = self._compute_reference_parts(layer, batch)
+                reference = self._reference_from_parts(layer, batch, parts[0], parts[1])
+                return (*parts, reference)
+
+            key = self._reference_cache_key(batch)
+            entry = self._reference_cache.get(key)
+            if entry is not None:
+                device = batch.device
+                dense_output = entry[0].to(device)
+                base_sum = entry[1].to(device)
+                top_weights = entry[2].to(device)
+                top_indices = entry[3].to(device)
+                flat = batch.reshape(-1, batch.shape[-1])
+                expert_input = layer.pre_feedforward_layernorm_2(flat)
+                reference = self._reference_from_parts(layer, batch, dense_output, base_sum)
+                if (
+                    os.environ.get("GSQ_REFERENCE_CACHE_VERIFY", "0") == "1"
+                    and self._reference_cache_verified < 8
+                ):
+                    fresh = self._compute_reference_parts(layer, batch)
+                    fresh_reference = self._reference_from_parts(
+                        layer, batch, fresh[0], fresh[1]
+                    )
+                    diff = (fresh_reference.float() - reference.float()).abs().max().item()
+                    self._reference_cache_verified += 1
+                    print(
+                        f"[GSQ] reference-cache verify: max_abs_diff={diff:.3e} "
+                        f"(reference max_abs={fresh_reference.float().abs().max().item():.3e})",
+                        flush=True,
+                    )
+                return dense_output, base_sum, expert_input, top_weights, top_indices, reference
+
+            dense_output, base_sum, expert_input, top_weights, top_indices = (
+                self._compute_reference_parts(layer, batch)
+            )
+            tensors = (dense_output, base_sum, top_weights, top_indices)
+            size = sum(t.numel() * t.element_size() for t in tensors)
+            limit = int(float(os.environ.get("GSQ_REFERENCE_CACHE_GB", "8")) * (1024 ** 3))
+            if self._reference_cache_bytes + size <= limit:
+                self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)
+                self._reference_cache_bytes += size
+            elif not self._reference_cache_full_warned:
+                self._reference_cache_full_warned = True
+                print(
+                    "[GSQ] reference cache full "
+                    f"({self._reference_cache_bytes / 1024 ** 3:.2f} GiB); remaining "
+                    "samples are recomputed each step. Raise GSQ_REFERENCE_CACHE_GB "
+                    "if host RAM allows.",
+                    flush=True,
+                )
+            reference = self._reference_from_parts(layer, batch, dense_output, base_sum)
+            return dense_output, base_sum, expert_input, top_weights, top_indices, reference
+
     def _freeze_current_layer(self):
         """Stop autograd from tracking the frozen base weights of this layer.
 
@@ -657,6 +758,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             )
 
         self._freeze_current_layer()
+        self._reference_cache_clear()
         layer = self.get_layer_module(self.current_layer_idx)
         layer_index = self.current_layer_idx
         setup_started = time.monotonic()
@@ -814,6 +916,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             if losses:
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
             self._expert_calibration_cache = None
+            self._reference_cache_clear()
 
         trainer.train_layer = train_layer_streamed
 

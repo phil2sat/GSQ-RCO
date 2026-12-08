@@ -524,16 +524,9 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
             torch.cuda.current_stream(self.device).synchronize()
             phase_start = time.perf_counter()
 
-        with torch.no_grad():
-            dense_output = self._dense_mlp(layer, batch, None)
-            dense_output = layer.post_feedforward_layernorm_1(dense_output)
-            base_sum, expert_input, top_weights, top_indices = self._expert_moe(
-                layer, batch, None, return_components=True
-            )
-            reference_expert = layer.post_feedforward_layernorm_2(base_sum).reshape_as(batch)
-            reference = (
-                batch + layer.post_feedforward_layernorm(dense_output + reference_expert)
-            ) * layer.layer_scalar
+        dense_output, base_sum, expert_input, top_weights, top_indices, reference = (
+            self._single_expert_reference(layer, batch)
+        )
 
         if step_timing is not None:
             torch.cuda.current_stream(self.device).synchronize()
