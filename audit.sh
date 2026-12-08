@@ -238,7 +238,7 @@ for layer in normalized:
     print(layer)
 PY
 )
-  if (("${#EXPERT_LAYERS[@]}" == 0)); then
+  if ((${#EXPERT_LAYERS[@]} == 0)); then
     echo "RCO report contains no expert-bearing decoder layers." >&2
     return 2
   fi
@@ -246,7 +246,7 @@ PY
   local expert_layer_count=${#EXPERT_LAYERS[@]}
   echo "[AUDIT RCO] database=$database expert_layers=$expert_layer_count replay_layers=$NUM_LAYERS"
   local started=$SECONDS
-  local layer report
+  local layer report completed=0
   for layer in "${EXPERT_LAYERS[@]}"; do
     report="$database/audit/layer-$(printf '%03d' "$layer").json"
     printf '[AUDIT RCO] layer=%d/%d START\n' "$((layer + 1))" "$NUM_LAYERS"
@@ -255,7 +255,7 @@ PY
       --experts 128 --group-size "$group_size" --bitwidths "${bitwidths[@]}" --audit-output "$report"
 
     local elapsed=$((SECONDS - started))
-    local completed=$((++AUDITED_EXPERT_LAYERS))
+    completed=$((completed + 1))
     local average=$((elapsed / completed))
     local remaining=$((average * (expert_layer_count - completed)))
     printf '[AUDIT RCO] %d/%d PASS | elapsed=%02d:%02d:%02d ETA~%02d:%02d:%02d\n' \
