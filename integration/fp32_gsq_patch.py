@@ -681,7 +681,7 @@ def patch_gemma_sparse_expert_load(source: str) -> str:
 
 
 def patch_gemma_reference_timing(source: str) -> str:
-    """Instrument dense and sparse reference-cache work without changing results."""
+    """Measure reference-cache host dispatch time with one final device synchronization."""
     start = source.index("    def _single_expert_reference(self, layer, batch):")
     end = source.index("    def _freeze_current_layer(", start)
     current = source[start:end]
@@ -689,30 +689,26 @@ def patch_gemma_reference_timing(source: str) -> str:
         return source
 
     method = '''    def _single_expert_reference(self, layer, batch):
-        """Return cached reference parts and report their individual costs on demand."""
+        """Return cached reference parts and report host dispatch timing on demand."""
         timing_enabled = os.environ.get("GSQ_STEP_TIMING", "0") == "1"
         timings = {}
         total_started = time.perf_counter()
 
-        def synchronize():
-            if timing_enabled and batch.is_cuda:
-                torch.cuda.current_stream(batch.device).synchronize()
-
         def mark(name, phase_started):
             if not timing_enabled:
                 return time.perf_counter()
-            synchronize()
             now = time.perf_counter()
-            timings[name] = (now - phase_started) * 1000.0
+            timings[name] = timings.get(name, 0.0) + (now - phase_started) * 1000.0
             return now
 
         def report(cache_state):
             if not timing_enabled:
                 return
-            synchronize()
-            total_ms = (time.perf_counter() - total_started) * 1000.0
+            if batch.is_cuda:
+                torch.cuda.current_stream(batch.device).synchronize()
+            total_wall_ms = (time.perf_counter() - total_started) * 1000.0
             fields = " ".join(
-                f"{name}_ms={timings.get(name, 0.0):.2f}"
+                f"{name}_host_ms={timings.get(name, 0.0):.2f}"
                 for name in (
                     "key", "dense_mlp", "dense_norm", "expert_moe",
                     "cache_store", "cache_restore", "expert_input",
@@ -722,7 +718,7 @@ def patch_gemma_reference_timing(source: str) -> str:
             print(
                 f"[GSQ_REFERENCE_TIMING] layer={self.current_layer_idx} "
                 f"cache={cache_state} shape={tuple(batch.shape)} "
-                f"{fields} total_ms={total_ms:.2f} "
+                f"{fields} total_wall_ms={total_wall_ms:.2f} "
                 f"entries={len(self._reference_cache)} "
                 f"bytes={self._reference_cache_bytes}",
                 flush=True,
@@ -771,6 +767,7 @@ def patch_gemma_reference_timing(source: str) -> str:
                     os.environ.get("GSQ_REFERENCE_CACHE_VERIFY", "0") == "1"
                     and self._reference_cache_verified < 8
                 ):
+                    verify_started = time.perf_counter()
                     fresh = self._compute_reference_parts(layer, batch)
                     fresh_reference = self._reference_from_parts(
                         layer, batch, fresh[0], fresh[1]
@@ -784,7 +781,7 @@ def patch_gemma_reference_timing(source: str) -> str:
                         f"(reference max_abs={fresh_reference.float().abs().max().item():.3e})",
                         flush=True,
                     )
-                    mark("verify", phase_started)
+                    mark("verify", verify_started)
                 report("hit")
                 return dense_output, base_sum, expert_input, top_weights, top_indices, reference
 
@@ -826,9 +823,8 @@ def patch_gemma_reference_timing(source: str) -> str:
 '''
     return source[:start] + method + source[end:]
 
-
 def patch_gemma_expert_moe_timing(source: str) -> str:
-    """Measure routing and per-expert GEMM stages only when step timing is enabled."""
+    """Measure MoE host dispatch stages without per-expert device synchronization."""
     start = source.index("    def _expert_moe(self, layer, residual, weights=None, return_components=False):")
     end = source.index("    def _feedforward(", start)
     current = source[start:end]
@@ -838,42 +834,34 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
     method = '''    def _expert_moe(self, layer, residual, weights=None, return_components=False):
         timing_enabled = os.environ.get("GSQ_STEP_TIMING", "0") == "1"
         timings = {}
-        explicit_syncs = 0
-        scalar_syncs = 0
         total_started = time.perf_counter() if timing_enabled else None
 
         def mark(name, phase_started):
-            nonlocal explicit_syncs
             if not timing_enabled:
                 return None
-            if residual.is_cuda:
-                torch.cuda.current_stream(residual.device).synchronize()
-                explicit_syncs += 1
             now = time.perf_counter()
             timings[name] = timings.get(name, 0.0) + (now - phase_started) * 1000.0
             return now
 
         def report(active_experts, token_counts):
-            nonlocal explicit_syncs
             if not timing_enabled:
                 return
             if residual.is_cuda:
                 torch.cuda.current_stream(residual.device).synchronize()
-                explicit_syncs += 1
-            total_ms = (time.perf_counter() - total_started) * 1000.0
+            total_wall_ms = (time.perf_counter() - total_started) * 1000.0
             names = (
                 "pre_norm", "router", "grouping", "expert_gather",
                 "gate_gemm", "up_gemm", "activation", "down_gemm",
                 "route_weight", "aggregation", "post_norm",
             )
             fields = " ".join(
-                f"{name}_ms={timings.get(name, 0.0):.2f}" for name in names
+                f"{name}_host_ms={timings.get(name, 0.0):.2f}" for name in names
             )
             print(
                 f"[GSQ_MOE_TIMING] layer={self.current_layer_idx} "
                 f"shape={tuple(residual.shape)} active_experts={active_experts} "
-                f"tokens_per_expert={token_counts} scalar_syncs={scalar_syncs} "
-                f"explicit_syncs={explicit_syncs} {fields} total_ms={total_ms:.2f}",
+                f"tokens_per_expert={token_counts} syncs=1 "
+                f"{fields} total_wall_ms={total_wall_ms:.2f}",
                 flush=True,
             )
 
@@ -893,24 +881,30 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         ).repeat_interleave(top_indices.shape[-1])
         expert_ids = top_indices.reshape(-1)
         route_weights = top_weights.reshape(-1).to(expert_input.dtype)
-        unique_experts = torch.unique(expert_ids, sorted=True)
         if timing_enabled:
+            phase_started = time.perf_counter()
+            routed_ids = expert_ids.detach().cpu().tolist()
+            token_counts_by_expert = {}
+            for expert_id in routed_ids:
+                token_counts_by_expert[expert_id] = token_counts_by_expert.get(expert_id, 0) + 1
+            expert_id_list = sorted(token_counts_by_expert)
             phase_started = mark("grouping", phase_started)
+        else:
+            expert_id_list = torch.unique(expert_ids, sorted=True)
 
         output = torch.zeros_like(expert_input)
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
         token_counts = []
 
-        for expert_id_tensor in unique_experts:
+        for expert_id_value in expert_id_list:
             phase_started = time.perf_counter() if timing_enabled else None
-            expert_id = int(expert_id_tensor.item())
             if timing_enabled:
-                scalar_syncs += 1
+                expert_id = int(expert_id_value)
+                token_counts.append(token_counts_by_expert[expert_id])
+            else:
+                expert_id = int(expert_id_value.item())
             selected = expert_ids == expert_id
-            if timing_enabled:
-                token_counts.append(int(selected.sum().item()))
-                scalar_syncs += 1
             token_idx = token_ids[selected]
             x = expert_input.index_select(0, token_idx)
             expert_prefix = f"{prefix}.experts.{expert_id}"
@@ -948,13 +942,13 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
                 phase_started = mark("aggregation", phase_started)
 
         if return_components:
-            report(unique_experts.numel(), token_counts)
+            report(len(expert_id_list), token_counts)
             return output, expert_input, top_weights, top_indices
 
         result = layer.post_feedforward_layernorm_2(output).reshape_as(residual)
         if timing_enabled:
             mark("post_norm", phase_started)
-        report(unique_experts.numel(), token_counts)
+        report(len(expert_id_list), token_counts)
         return result
 
 '''
