@@ -11,6 +11,44 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import nn
+
+
+class _RCOModelBody(nn.Module):
+    """Expose the Gemma 4 text model under RCO's canonical module namespace."""
+
+    def __init__(self, language_model: nn.Module) -> None:
+        super().__init__()
+        self.language_model = language_model
+
+
+class _RCOModelView(nn.Module):
+    """Provide RCO paths while sharing every parameter with the active GSQ model."""
+
+    def __init__(self, gsq_model: nn.Module) -> None:
+        super().__init__()
+        language_model = getattr(gsq_model.model, "language_model", None)
+        if language_model is None:
+            language_model = gsq_model.model
+        if not hasattr(gsq_model, "lm_head"):
+            raise RuntimeError("The active GSQ Gemma 4 model does not expose lm_head.")
+
+        self.model = _RCOModelBody(language_model)
+        self.lm_head = gsq_model.lm_head
+        self.config = gsq_model.config
+        if hasattr(gsq_model, "seqlen"):
+            self.seqlen = gsq_model.seqlen
+        object.__setattr__(self, "_gsq_model", gsq_model)
+
+    def forward(self, *args, **kwargs):
+        """Delegate full-model forwards to the original GSQ model."""
+        return self._gsq_model(*args, **kwargs)
+
+    def tie_weights(self) -> None:
+        """Delegate weight tying to the original GSQ model when requested."""
+        tie_weights = getattr(self._gsq_model, "tie_weights", None)
+        if callable(tie_weights):
+            tie_weights()
 
 
 class RCOInlineRunner:
@@ -22,7 +60,8 @@ class RCOInlineRunner:
             raise RuntimeError("Inline RCO currently requires the single-process GSQ runtime.")
         if os.environ.get("RCO_EXPERTS_ONLY", "0") != "1":
             raise RuntimeError("Inline RCO requires RCO_EXPERTS_ONLY=1.")
-        self.model = wrapper.model
+        self.gsq_model = wrapper.model
+        self.model = _RCOModelView(self.gsq_model)
         self.run_id = str(run_id)
         self.root = Path(os.environ.get("GSQ_RCO_ROOT", "")).expanduser().resolve()
         self.rco_root = Path(os.environ.get("RCO_ROOT", self.root / "vendor" / "RCO")).expanduser().resolve()
@@ -230,7 +269,7 @@ class RCOInlineRunner:
                     input_ids = input_kwargs["input_ids"].detach().cpu()
                     sample_input_ids.append(input_ids)
                     try:
-                        self.model(
+                        self.gsq_model(
                             *to(input_args, device=self.device),
                             **to(input_kwargs, device=self.device),
                         )
