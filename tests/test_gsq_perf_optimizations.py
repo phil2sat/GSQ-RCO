@@ -64,6 +64,14 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("GSQ_CPU_ROUTE_GROUPING", method)
         self.assertIn('os.environ.get("GSQ_CPU_ROUTE_GROUPING", "1")', method)
         self.assertIn('getattr(self, "_gsq_cpu_route_grouping_active", False)', method)
+        adapter_source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("self._gsq_cpu_route_grouping_active = False", adapter_source)
+        self.assertIn("self._gsq_cpu_route_grouping_active = True", adapter_source)
+        self.assertIn("finally:", adapter_source)
+        self.assertIn("expert_trainer_loss = self._initialize_one_expert_gptq(", adapter_source)
+
         self.assertIn("expert_ids.detach().to(", method)
         self.assertIn("route_order_host = sorted(", method)
         self.assertIn("torch.argsort(expert_ids, stable=True)", method)
