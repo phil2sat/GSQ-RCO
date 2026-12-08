@@ -4,6 +4,8 @@ import ast
 import unittest
 from pathlib import Path
 
+from integration.fp32_gsq_patch import patch_gsq_batch_prefetch
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,22 +48,56 @@ class GsqGpuFeedTests(unittest.TestCase):
         adapter_source = self.read("integration/gsq_gemma4_a4b.py")
 
         self.assertIn("self.model._gsq_active_batch_key = (", patch_source)
+        self.assertIn("owns_batch_key = getattr(", patch_source)
         self.assertIn("int(cache_storage.data_ptr())", patch_source)
         self.assertIn('active_key = getattr(self, "_gsq_active_batch_key", None)', adapter_source)
         self.assertIn("                active_key,\n", adapter_source)
 
-    def test_reference_cache_stays_on_the_gpu(self) -> None:
+    def test_reference_cache_stays_on_the_gpu_in_the_installed_runtime_patch(self) -> None:
         adapter_source = self.read("integration/gsq_gemma4_a4b.py")
+        patch_source = self.read("integration/fp32_gsq_patch.py")
+        reference_start = patch_source.index("def patch_gemma_reference_timing(")
+        reference_end = patch_source.index("def patch_gemma_expert_moe_timing(", reference_start)
+        runtime_reference_patch = patch_source[reference_start:reference_end]
 
         self.assertIn("kept resident on the GPU", adapter_source)
         self.assertIn(
             "self._reference_cache[key] = tuple(t.detach() for t in tensors)",
             adapter_source,
         )
+        self.assertIn(
+            "self._reference_cache[key] = tuple(t.detach() for t in tensors)",
+            runtime_reference_patch,
+        )
         self.assertNotIn(
             "self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)",
-            adapter_source,
+            runtime_reference_patch,
         )
+
+    def test_quarter_gpu_cache_and_four_batch_prefetch_are_installed(self) -> None:
+        upstream = """class QuantizationTrainer:
+    def get_random_batch_indices(self, x, num_samples, batch_size):
+        permutation = torch.randperm(num_samples // batch_size)
+        for index in permutation:
+            start = index * batch_size
+            yield x[start:start + batch_size]
+
+    def average_grads(self):
+        pass
+"""
+        patched = patch_gsq_batch_prefetch(upstream)
+        ast.parse(patched)
+
+        self.assertIn('GSQ_TRAIN_GPU_CACHE_FRACTION", "0.25"', patched)
+        self.assertIn('GSQ_TRAIN_GPU_CACHE_GB", "1.0"', patched)
+        self.assertIn('GSQ_TRAIN_PREFETCH_BATCHES", "4"', patched)
+        self.assertIn("torch.cuda.Stream(device=device)", patched)
+        self.assertIn("copy_stream.wait_event(previous_use)", patched)
+        self.assertIn("current_stream.wait_event(copy_events[slot])", patched)
+        self.assertIn("self.model._gsq_train_input_prefetch_cache = cache_entry", patched)
+
+        runtime_source = self.read("integration/fp32_gsq_patch.py")
+        self.assertIn("(root / " + '"src" / "trainer.py", patch_gsq_batch_prefetch)', runtime_source)
 
     def test_progress_loss_conversion_is_throttled(self) -> None:
         installer_source = self.read("integration/install_gsq.py")
