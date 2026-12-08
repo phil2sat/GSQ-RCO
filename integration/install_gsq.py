@@ -308,7 +308,11 @@ class LiveProgress:
         bar = "━" * filled + "─" * (bar_width - filled)
         percent_text = f"{percentage:5.1f}%"
         count_text = f"{completed:05d}/{self.total:05d}"
-        rate_unit = "step/s" if self.unit == "steps" else "batch/s"
+        rate_unit = (
+            "step/s" if self.unit == "steps"
+            else "sample/s" if self.unit == "samples"
+            else "batch/s"
+        )
         rate_text = f"{rate:>4.2f} {rate_unit}"
         timing_text = f"{elapsed}<{eta}"
         detail_text = str(current).replace("\\n", " ").strip()
@@ -621,9 +625,9 @@ def patch_gsq_trainer_progress(source: str) -> str:
             training_progress = (
                 LiveProgress(
                     f"{layer_progress_label} Gumbel E{epoch + 1}/{num_epochs}",
-                    steps_per_epoch,
-                    unit="steps",
-                    report_interval=step_report_interval,
+                    steps_per_epoch * batch_size,
+                    unit="samples",
+                    report_interval=step_report_interval * batch_size,
                 ).start()
                 if self.global_rank == 0
                 else None
@@ -642,16 +646,22 @@ def patch_gsq_trainer_progress(source: str) -> str:
         source, count = step_pattern.subn(
             '''                if training_progress is not None:
                     completed_steps = len(epoch_losses)
+                    completed_samples = min(
+                        num_samples, completed_steps * batch_size
+                    )
                     if (
                         completed_steps % step_report_interval == 0
                         or completed_steps == steps_per_epoch
                     ):
                         training_progress.update(
-                            completed_steps,
-                            detail=f"loss={float(loss):.2e}",
+                            completed_samples,
+                            detail=(
+                                f"updates={completed_steps}/{steps_per_epoch} "
+                                f"loss={float(loss):.2e}"
+                            ),
                         )
                     else:
-                        training_progress.update(completed_steps)''',
+                        training_progress.update(completed_samples)''',
             source,
             count=1,
         )
