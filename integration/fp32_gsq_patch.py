@@ -895,7 +895,10 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             phase_started = time.perf_counter()
         expert_segments = []
         token_counts = []
-        if os.environ.get("GSQ_CPU_ROUTE_GROUPING", "0") == "1":
+        if (
+            os.environ.get("GSQ_CPU_ROUTE_GROUPING", "1") == "1"
+            and getattr(self, "_gsq_cpu_route_grouping_active", False)
+        ):
             expert_ids_host = expert_ids.detach().to(
                 device="cpu", dtype=torch.int64
             ).tolist()
