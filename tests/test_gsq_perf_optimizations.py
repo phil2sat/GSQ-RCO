@@ -63,12 +63,14 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("_host_ms", method)
         self.assertIn("GSQ_CPU_ROUTE_GROUPING", method)
         self.assertIn('os.environ.get("GSQ_CPU_ROUTE_GROUPING", "1")', method)
-        self.assertIn('getattr(self, "_gsq_cpu_route_grouping_active", False)', method)
+        self.assertIn('getattr(self, "_gsq_run_grouping_active", False)', method)
         adapter_source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
             encoding="utf-8"
         )
-        self.assertIn("self._gsq_cpu_route_grouping_active = False", adapter_source)
-        self.assertIn("self._gsq_cpu_route_grouping_active = True", adapter_source)
+        self.assertIn("self._gsq_run_grouping_active = False", adapter_source)
+        self.assertIn("self._gsq_run_grouping_active = True", adapter_source)
+        self.assertIn("PROTECTED RUN BOUNDARY:", adapter_source)
+        self.assertIn("do not group any route or GEMM during GPTQ/Hessian initialization", adapter_source)
         self.assertIn("finally:", adapter_source)
         self.assertIn("expert_trainer_loss = self._initialize_one_expert_gptq(", adapter_source)
 
@@ -76,6 +78,8 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("route_order_host = sorted(", method)
         self.assertIn("torch.argsort(expert_ids, stable=True)", method)
         self.assertIn('os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1")', method)
+        self.assertIn('getattr(self, "_gsq_run_grouping_active", False)', method)
+        self.assertIn("PROTECTED: grouped GEMM is a training-run optimization only.", method)
         self.assertIn("grouped_padding_efficiency_pct", method)
         self.assertIn("GSQ_GROUPED_EXPERT_GEMM", method)
         self.assertIn("torch.bmm(", method)
