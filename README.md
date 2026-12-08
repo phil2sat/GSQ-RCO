@@ -333,7 +333,9 @@ GSQ_GROUPED_EXPERT_GEMM=0
 
 ### CPU route grouping: default enabled
 
-Both grouped execution paths are protected by one explicit training-phase state. `GSQ_CPU_ROUTE_GROUPING=1` and `GSQ_GROUPED_EXPERT_GEMM=1` remain the defaults, but neither path is entered during layer setup, calibration-cache collection, or any expert GPTQ/Hessian initialization. The state starts disabled and is enabled only inside the actual GSQ Gumbel training callback (dense training and per-expert Gumbel training); it is disabled again around every GPTQ/Hessian initialization and restored after the layer run. This boundary is intentional and protected by regression tests. Do not move grouped execution into calibration or GPTQ initialization.
+CPU route grouping is separately phase-gated: `GSQ_CPU_ROUTE_GROUPING=1` remains the default, but the CPU sorting branch is used only during the actual Gumbel training callback (dense training and per-expert Gumbel training). It is disabled during layer setup, calibration-cache collection, and GPTQ/Hessian initialization. The training-phase flag is protected by regression tests.
+
+Grouped expert GEMM remains on its established global default: `GSQ_GROUPED_EXPERT_GEMM=1`. Its activation is deliberately **not** tied to the CPU route-grouping phase flag. Do not couple these two switches: the CPU sort is run-only, while grouped GEMM retains the pre-existing behavior across all MoE forward paths.
 
 When active, it copies the flattened expert IDs to host memory, sorts route positions on the CPU by expert ID, builds contiguous expert segments, and transfers the resulting route-order index tensor back to the device.
 
