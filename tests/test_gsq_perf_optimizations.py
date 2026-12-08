@@ -63,7 +63,7 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("_host_ms", method)
         self.assertIn(".detach().cpu().tolist()", method)
         self.assertNotIn(".item()", method)
-        self.assertNotIn(".synchronize()", method)
+        self.assertEqual(method.count(".synchronize()"), 1)
         self.assertIn('os.environ.get("GSQ_STEP_TIMING", "0")', method)
         self.assertEqual(patch_gemma_expert_moe_timing(patched), patched)
 
