@@ -794,7 +794,9 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 self._freeze_current_layer()
                 train_started = time.monotonic()
                 try:
-                    return original_dense_train(*args, **kwargs)
+                    result = original_dense_train(*args, **kwargs)
+                    self.flush_pending_saves()
+                    return result
                 finally:
                     self._gsq_eta.record_dense_train(
                         layer_index, time.monotonic() - train_started
@@ -941,6 +943,12 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             losses.extend(expert_gptq_losses)
             if losses:
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
+
+            # Checkpoints are written while subsequent experts are being trained.
+            # Flush only at the layer boundary so saved progress never points at
+            # incomplete expert shards.
+            self.flush_pending_saves()
+
             self._expert_calibration_cache = None
             self._reference_cache_clear()
             self._gsq_train_input_prefetch_cache = None
