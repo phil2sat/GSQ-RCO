@@ -746,7 +746,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                     "[GSQ] reference cache full "
                     f"({self._reference_cache_bytes / 1024 ** 3:.2f} GiB); remaining "
                     "samples are recomputed each step. Raise GSQ_REFERENCE_CACHE_GB "
-                    "if host RAM allows.",
+                    "only when sufficient GPU VRAM is available.",
                     flush=True,
                 )
             reference = self._reference_from_parts(layer, batch, dense_output, base_sum)
