@@ -184,7 +184,7 @@ def _gsq_runtime_dtype():
 
 
 def patch_async_checkpoint_saving(source: str) -> str:
-    """Move checkpoint copies, compression, and disk I/O to a bounded writer thread."""
+    """Stage immutable checkpoint snapshots in pinned RAM and serialize them asynchronously."""
     start = source.index("    def save_to_disc(")
     end = source.index("    def save_attention_to_disc(", start)
     current = source[start:end]
@@ -199,14 +199,26 @@ def patch_async_checkpoint_saving(source: str) -> str:
         if getattr(self, "_gsq_save_queue", None) is not None:
             return
 
-        queue_size = int(os.environ.get("GSQ_ASYNC_SAVE_QUEUE", "24"))
-        if queue_size < 1:
-            raise ValueError("GSQ_ASYNC_SAVE_QUEUE must be a positive integer")
+        max_gib = float(os.environ.get("GSQ_ASYNC_SAVE_MAX_GIB", "8.0"))
+        if max_gib <= 0:
+            raise ValueError("GSQ_ASYNC_SAVE_MAX_GIB must be positive")
 
-        self._gsq_save_queue = queue.Queue(maxsize=queue_size)
+        self._gsq_save_queue = queue.Queue()
         self._gsq_save_lock = threading.Lock()
+        self._gsq_save_condition = threading.Condition(self._gsq_save_lock)
         self._gsq_save_pending = 0
+        self._gsq_save_pending_bytes = 0
+        self._gsq_save_max_bytes = int(max_gib * (1024 ** 3))
         self._gsq_save_error = None
+
+        copy_enabled = (
+            torch.cuda.is_available()
+            and str(self.device).startswith("cuda")
+        )
+        self._gsq_save_copy_stream = (
+            torch.cuda.Stream(device=self.device) if copy_enabled else None
+        )
+
         self._gsq_save_thread = threading.Thread(
             target=self._gsq_save_worker,
             name="gsq-checkpoint-writer",
@@ -214,19 +226,106 @@ def patch_async_checkpoint_saving(source: str) -> str:
         )
         self._gsq_save_thread.start()
 
+    def _gsq_apply_checkpoint_pairs(self, prefix, pairs):
+        """Apply quantized tensors to the live layer before asynchronous persistence."""
+        import re
+
+        saved_prefixes = getattr(self, "_gsq_in_memory_saved_prefixes", None)
+        if saved_prefixes is None:
+            saved_prefixes = set()
+            self._gsq_in_memory_saved_prefixes = saved_prefixes
+
+        expert_pattern = getattr(self, "_EXPERT_NAME", None)
+        for name, pair in pairs.items():
+            weight = pair[0].detach()
+            full_name = f"{prefix}.{name}"
+            expert_match = (
+                expert_pattern.match(full_name)
+                if expert_pattern is not None
+                else None
+            )
+
+            if expert_match is not None and hasattr(self, "_write_fused_expert_slice"):
+                layer_prefix, expert_id, projection = expert_match.groups()
+                self._write_fused_expert_slice(
+                    layer_prefix,
+                    int(expert_id),
+                    projection,
+                    weight,
+                )
+                continue
+
+            module_name = full_name.replace(".language_model", "")
+            module = self.model.get_submodule(module_name)
+            target = getattr(module, "weight", None)
+            if target is None:
+                raise RuntimeError(
+                    f"Cannot apply quantized checkpoint tensor in memory: {full_name}"
+                )
+
+            with torch.no_grad():
+                if target.device.type == "meta":
+                    from accelerate.utils import set_module_tensor_to_device
+
+                    set_module_tensor_to_device(
+                        self.model,
+                        module_name,
+                        self.device,
+                        value=weight.to(device=self.device, dtype=target.dtype),
+                        dtype=target.dtype,
+                    )
+                else:
+                    target.copy_(
+                        weight.to(device=target.device, dtype=target.dtype)
+                    )
+
+        saved_prefixes.add(prefix)
+
+    def _gsq_reserve_save_bytes(self, amount):
+        """Bound pinned-RAM staging while allowing one oversized checkpoint task."""
+        import time
+
+        amount = max(0, int(amount))
+        condition = self._gsq_save_condition
+        announced = False
+        with condition:
+            while (
+                self._gsq_save_pending_bytes > 0
+                and self._gsq_save_pending_bytes + amount > self._gsq_save_max_bytes
+            ):
+                if not announced and self.rank == 0:
+                    print(
+                        "[GSQ_ASYNC_SAVE] status=ram_backpressure "
+                        f"pending_gib={self._gsq_save_pending_bytes / (1024 ** 3):.2f} "
+                        f"next_gib={amount / (1024 ** 3):.2f} "
+                        f"limit_gib={self._gsq_save_max_bytes / (1024 ** 3):.2f}",
+                        flush=True,
+                    )
+                    announced = True
+                condition.wait(timeout=0.25)
+
+            if amount > self._gsq_save_max_bytes and self.rank == 0:
+                print(
+                    "[GSQ_ASYNC_SAVE] status=oversized_task "
+                    f"task_gib={amount / (1024 ** 3):.2f} "
+                    f"limit_gib={self._gsq_save_max_bytes / (1024 ** 3):.2f}",
+                    flush=True,
+                )
+            self._gsq_save_pending_bytes += amount
+
+    def _gsq_release_save_bytes(self, amount):
+        condition = self._gsq_save_condition
+        with condition:
+            self._gsq_save_pending_bytes = max(
+                0, self._gsq_save_pending_bytes - int(amount)
+            )
+            condition.notify_all()
+
     def _gsq_save_worker(self):
         import os
         import threading
         import time
         import traceback
-
-        copy_enabled = (
-            torch.cuda.is_available()
-            and str(self.device).startswith("cuda")
-        )
-        copy_stream = (
-            torch.cuda.Stream(device=self.device) if copy_enabled else None
-        )
 
         while True:
             task = self._gsq_save_queue.get()
@@ -234,59 +333,20 @@ def patch_async_checkpoint_saving(source: str) -> str:
                 self._gsq_save_queue.task_done()
                 return
 
-            prefix, pairs, ready_event = task
-            started = time.perf_counter()
+            prefix, cpu_pairs, copy_done, task_bytes, queued_at = task
             temporary_path = None
+            copy_wait_ms = 0.0
+            compress_ms = 0.0
+            write_ms = 0.0
             try:
-                cpu_pairs = []
-                if copy_enabled:
-                    with torch.cuda.stream(copy_stream):
-                        if ready_event is not None:
-                            copy_stream.wait_event(ready_event)
-
-                        for name, pair in pairs.items():
-                            weight_source = pair[0].detach()
-                            scale_source = (
-                                pair[1][0]
-                                if isinstance(pair[1], tuple)
-                                else pair[1]
-                            )
-                            scale_source = scale_source.detach()
-
-                            weight_cpu = torch.empty(
-                                tuple(weight_source.shape),
-                                dtype=weight_source.dtype,
-                                device="cpu",
-                                pin_memory=True,
-                            )
-                            scale_cpu = torch.empty(
-                                tuple(scale_source.shape),
-                                dtype=scale_source.dtype,
-                                device="cpu",
-                                pin_memory=True,
-                            )
-                            weight_cpu.copy_(weight_source, non_blocking=True)
-                            scale_cpu.copy_(scale_source, non_blocking=True)
-                            cpu_pairs.append((name, weight_cpu, scale_cpu))
-
-                        copy_done = torch.cuda.Event()
-                        copy_done.record(copy_stream)
+                copy_started = time.perf_counter()
+                if copy_done is not None:
                     copy_done.synchronize()
-                else:
-                    for name, pair in pairs.items():
-                        scale_source = (
-                            pair[1][0]
-                            if isinstance(pair[1], tuple)
-                            else pair[1]
-                        )
-                        cpu_pairs.append((
-                            name,
-                            pair[0].detach().cpu(),
-                            scale_source.detach().cpu(),
-                        ))
+                copy_wait_ms = (time.perf_counter() - copy_started) * 1000.0
 
                 os.makedirs(self.save_dir, exist_ok=True)
                 to_save = {}
+                compress_started = time.perf_counter()
                 for name, weight_cpu, scale_cpu in cpu_pairs:
                     compressed = self._compress_weight(
                         weight_cpu.contiguous(),
@@ -296,21 +356,29 @@ def patch_async_checkpoint_saving(source: str) -> str:
                     to_save[base + ".weight_packed"] = compressed["weight_packed"]
                     to_save[base + ".weight_scale"] = scale_cpu
                     to_save[base + ".weight_shape"] = compressed["weight_shape"]
+                compress_ms = (time.perf_counter() - compress_started) * 1000.0
 
                 safe = prefix.replace(".", "_")
                 path = os.path.join(self.save_dir, f"{safe}.safetensors")
                 temporary_path = (
                     f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
                 )
+                write_started = time.perf_counter()
                 safe_save_file(to_save, temporary_path)
                 os.replace(temporary_path, path)
                 temporary_path = None
+                write_ms = (time.perf_counter() - write_started) * 1000.0
 
                 print(
                     "[GSQ_ASYNC_SAVE] "
                     f"status=written prefix={prefix} "
-                    f"seconds={time.perf_counter() - started:.2f} "
-                    f"pending={self._gsq_save_pending}",
+                    f"bytes={task_bytes} "
+                    f"copy_wait_ms={copy_wait_ms:.1f} "
+                    f"compress_ms={compress_ms:.1f} "
+                    f"write_ms={write_ms:.1f} "
+                    f"total_ms={(time.perf_counter() - queued_at) * 1000.0:.1f} "
+                    f"pending={self._gsq_save_pending} "
+                    f"pending_gib={self._gsq_save_pending_bytes / (1024 ** 3):.2f}",
                     flush=True,
                 )
             except Exception as error:
@@ -324,12 +392,16 @@ def patch_async_checkpoint_saving(source: str) -> str:
                         os.unlink(temporary_path)
                     except OSError:
                         pass
-                with self._gsq_save_lock:
+                with self._gsq_save_condition:
                     self._gsq_save_pending -= 1
+                    self._gsq_save_pending_bytes = max(
+                        0, self._gsq_save_pending_bytes - int(task_bytes)
+                    )
+                    self._gsq_save_condition.notify_all()
                 self._gsq_save_queue.task_done()
 
     def flush_pending_saves(self):
-        """Wait for all queued checkpoints and propagate writer failures."""
+        """Wait for staged checkpoints and propagate background writer failures."""
         queue = getattr(self, "_gsq_save_queue", None)
         if queue is None:
             return
@@ -342,36 +414,101 @@ def patch_async_checkpoint_saving(source: str) -> str:
             ) from error
 
         if self.rank == 0:
-            print("[GSQ_ASYNC_SAVE] status=flushed pending=0", flush=True)
+            print("[GSQ_ASYNC_SAVE] status=flushed pending=0 pending_gib=0.00", flush=True)
 
     def save_to_disc(self, pfx, pairs):
-        """Queue an immutable checkpoint snapshot without blocking model compute."""
+        """Apply quantized weights in memory and queue a pinned-RAM checkpoint snapshot."""
         self._gsq_ensure_save_worker()
         if self._gsq_save_error is not None:
             raise RuntimeError(
                 f"Background GSQ checkpoint writer failed: {self._gsq_save_error}"
             ) from self._gsq_save_error
 
-        ready_event = None
-        if torch.cuda.is_available() and str(self.device).startswith("cuda"):
-            ready_event = torch.cuda.Event()
-            ready_event.record(torch.cuda.current_stream(self.device))
+        self._gsq_apply_checkpoint_pairs(pfx, pairs)
 
-        with self._gsq_save_lock:
-            self._gsq_save_pending += 1
+        staging_bytes = 0
+        for pair in pairs.values():
+            scale_source = pair[1][0] if isinstance(pair[1], tuple) else pair[1]
+            staging_bytes += pair[0].numel() * pair[0].element_size()
+            staging_bytes += scale_source.numel() * scale_source.element_size()
+        self._gsq_reserve_save_bytes(staging_bytes)
 
+        cpu_pairs = []
+        copy_done = None
         try:
-            self._gsq_save_queue.put((pfx, pairs, ready_event))
-        except Exception:
+            copy_enabled = self._gsq_save_copy_stream is not None
+            if copy_enabled:
+                current_stream = torch.cuda.current_stream(self.device)
+                ready_event = torch.cuda.Event()
+                ready_event.record(current_stream)
+                copy_stream = self._gsq_save_copy_stream
+
+                with torch.cuda.stream(copy_stream):
+                    copy_stream.wait_event(ready_event)
+                    for name, pair in pairs.items():
+                        weight_source = pair[0].detach()
+                        scale_source = (
+                            pair[1][0]
+                            if isinstance(pair[1], tuple)
+                            else pair[1]
+                        ).detach()
+
+                        weight_cpu = torch.empty(
+                            tuple(weight_source.shape),
+                            dtype=weight_source.dtype,
+                            device="cpu",
+                            pin_memory=True,
+                        )
+                        scale_cpu = torch.empty(
+                            tuple(scale_source.shape),
+                            dtype=scale_source.dtype,
+                            device="cpu",
+                            pin_memory=True,
+                        )
+                        weight_cpu.copy_(weight_source, non_blocking=True)
+                        scale_cpu.copy_(scale_source, non_blocking=True)
+                        weight_source.record_stream(copy_stream)
+                        scale_source.record_stream(copy_stream)
+                        cpu_pairs.append((name, weight_cpu, scale_cpu))
+
+                    copy_done = torch.cuda.Event()
+                    copy_done.record(copy_stream)
+            else:
+                for name, pair in pairs.items():
+                    scale_source = pair[1][0] if isinstance(pair[1], tuple) else pair[1]
+                    cpu_pairs.append((
+                        name,
+                        pair[0].detach().cpu().contiguous(),
+                        scale_source.detach().cpu().contiguous(),
+                    ))
+
+            queued_at = time.perf_counter()
             with self._gsq_save_lock:
-                self._gsq_save_pending -= 1
+                self._gsq_save_pending += 1
+            try:
+                self._gsq_save_queue.put(
+                    (pfx, cpu_pairs, copy_done, staging_bytes, queued_at)
+                )
+            except Exception:
+                with self._gsq_save_condition:
+                    self._gsq_save_pending -= 1
+                    self._gsq_save_pending_bytes = max(
+                        0, self._gsq_save_pending_bytes - staging_bytes
+                    )
+                    self._gsq_save_condition.notify_all()
+                raise
+        except Exception:
+            if self._gsq_save_pending_bytes >= staging_bytes:
+                self._gsq_release_save_bytes(staging_bytes)
             raise
 
         if self.rank == 0:
             print(
                 "[GSQ_ASYNC_SAVE] "
-                f"status=queued prefix={pfx} "
-                f"pending={self._gsq_save_pending}",
+                f"status=staged prefix={pfx} "
+                f"bytes={staging_bytes} "
+                f"pending={self._gsq_save_pending} "
+                f"pending_gib={self._gsq_save_pending_bytes / (1024 ** 3):.2f}",
                 flush=True,
             )
 
