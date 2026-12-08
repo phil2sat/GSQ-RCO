@@ -13,8 +13,8 @@ The upstream repositories are cloned into `vendor/` by `bootstrap.sh`. They are 
 |---|---|
 | Model | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy` |
 | llama.cpp | `/models/llama.cpp` |
-| RCO database, search workspace, and final GGUF | `/server/models/gemma4-gsq-rco` |
-| GSQ activation cache and RCO search offload | `/models/gemma4-gsq-rco` |
+| RCO candidate database, Build checkpoint, and final GGUF | `/server/models/gemma4-gsq-rco` |
+| GSQ activation cache and RCO Search offload | `/models/gemma4-gsq-rco` |
 | GGUF target size | `13750MiB` |
 | Runtime dtype | FP32 (GFX900 runtime baseline) |
 | RCO FastOBQ input-column group size | 64 |
@@ -255,19 +255,25 @@ The base TheRock repository and its active branch are part of the reproducibilit
 - Required Python: `~/therock/apps/axolotl/.venv/bin/python`
 - Required SDK resolver: `~/therock/.venv/bin/rocm-sdk`
 
-## FP32 runtime choice and runtime estimation
+## GSQ runtime precision
 
-FP32 is the default GFX900 quantization runtime baseline in this integration. The GSQ runtime precision is selectable with `GSQ_DTYPE`; the selected dtype is applied consistently to model weights, Gumbel logits, router-cache weights, and floating checkpoint restoration. RCO search deltas retain their separate FP32 implementation.
+GSQ supports BF16 and FP32. The complete `run.sh` pipeline defaults to BF16 and applies the selected dtype to model weights, Gumbel logits, router-cache weights, and floating checkpoint restoration. FP16 is disabled because it is not qualified for this GFX900 workflow. RCO search deltas retain their separate FP32 implementation.
 
-Set the precision on the GSQ runner:
+Set the precision on the complete pipeline:
+
+```bash
+./run.sh --dtype bf16
+./run.sh --dtype fp32
+```
+
+For a standalone GSQ diagnostic, `scripts/run_gsq.sh` defaults to FP32 unless `GSQ_DTYPE` is set:
 
 ```bash
 GSQ_DTYPE=bf16 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
-GSQ_DTYPE=fp16 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
 GSQ_DTYPE=fp32 GSQ_MAX_LAYERS=1 bash scripts/run_gsq.sh
 ```
 
-Accepted values are `fp32` / `float32`, `bf16` / `bfloat16`, and `fp16` / `float16`. The default is `fp32` when the variable is omitted. The runner prints the normalized selection before launching GSQ. This setting does not change `data.num_samples`, GSQ/GPTQ bitwidths, group size, or RCO's explicit FP32 quantization path. FP16 support is wired through the dtype selection but still requires numerical and performance qualification on the target GFX900 device.
+Accepted values are `bf16` / `bfloat16` and `fp32` / `float32`. This setting does not change `data.num_samples`, GSQ/GPTQ bitwidths, group size, or RCO's explicit FP32 search-delta path.
 
 Enable the existing GSQ step instrumentation with:
 
@@ -668,18 +674,18 @@ Run the complete quantization from the repository root:
 ./run.sh
 ```
 
-The pipeline produces **one model and one final GGUF**. The stages are connected through the actual model weights:
+The supported top-level pipeline produces one final size-targeted GGUF. GSQ and RCO FastOBQ are integrated into the same decoder-layer lifecycle:
 
-1. **GSQ** quantizes every decoder layer and writes its packed per-layer checkpoint.
-2. **GSQ source audit** verifies every layer and writes the reports used by the bridge. This is read-only.
-3. **GSQ-to-RCO bridge** dequantizes the complete GSQ checkpoint into one indexed, layer-complete RCO input checkpoint. It preserves the GSQ result for dense and non-expert tensors and supplies the GSQ-derived expert weights to RCO.
-4. **RCO FastOBQ** builds 3/4/5/8-bit candidates and QParams from that GSQ-derived checkpoint. It does not start from the original model.
-5. **RCO Search** selects the bitwidth assignment against the same GSQ-derived checkpoint.
-6. **RCO Build** materializes the selected RCO expert weights into that same model lineage.
-7. **GGUF export** converts the materialized model and writes one size-targeted GGUF.
-8. **Final audit** verifies the complete GSQ and RCO artifacts and records the per-layer quality comparisons. It does not quantize or modify model weights.
+1. **RCO calibration capture:** while the embedding and layer 0 are resident, the GSQ process captures a separate C4 input stream for RCO. The default is 32,768 calibration tokens at sequence length 512 (64 sequences); it is independent of the GSQ train, validation, and GPTQ activation sets.
+2. **Layerwise GSQ + RCO FastOBQ:** GSQ quantizes the active decoder layer and commits its per-layer checkpoint. Before that layer is offloaded, RCO FastOBQ reads the same live GSQ layer, unfuses its experts without copying the backing weights, generates candidate weights and QParams for the configured bitwidths, and replays the layer using the configured RCO calibration bitwidth (4-bit by default). That replay advances RCO's independent C4 activation stream to the next layer. The original fused GSQ expert module is restored before GSQ continues.
+3. **GSQ source audit:** after all decoder layers complete, the read-only GSQ audit validates the saved per-layer checkpoint.
+4. **Temporary Search reference overlay:** the bridge assembles a complete indexed model view from the original model shards plus the saved GSQ layer overrides. This is required by global RCO Search and Build; it is created only after the integrated FastOBQ pass and removed after GGUF export by default.
+5. **Global RCO Search:** Search evaluates the candidates from every expert layer against the same GSQ-derived reference model and selects one exact-budget bitwidth assignment.
+6. **RCO Build:** the selected expert weights are materialized into the GSQ-derived model lineage.
+7. **GGUF export:** the materialized checkpoint is converted to GGUF and quantized to the configured target size.
+8. **Final audit:** the read-only audit verifies GSQ provenance, RCO candidate/QParams artifacts, replay coverage, Search/Build outputs, and the final GGUF.
 
-The original model path is retained as the comparison reference. Quantization, search, checkpoint materialization, and export all use the same GSQ-derived model lineage.
+The separate standalone RCO FastOBQ stage is not run by `run.sh`. The large Search reference overlay is still needed for global Search, but no second full-model FastOBQ pass or pre-FastOBQ GSQ-to-RCO checkpoint conversion is performed.
 
 ### Run switches
 
@@ -687,18 +693,19 @@ The original model path is retained as the comparison reference. Quantization, s
 ./run.sh --resume
 ./run.sh --reuse-gsq --gsq-run-id <run_id>
 ./run.sh --force
+./run.sh --force --reuse-gsq --gsq-run-id <run_id>
 ./run.sh --no-audit
 ./run.sh --audit-only
-GSQ_DTYPE=bf16 ./run.sh
+./run.sh --dtype bf16
 ./run.sh --target-size 13750MiB
 ```
 
-- `--resume` resumes GSQ and RCO from their existing run state.
-- `--reuse-gsq` skips GSQ and continues from a completed GSQ run. Use `--gsq-run-id` to select it explicitly.
-- `--force` starts RCO FastOBQ fresh and replaces the RCO checkpoint and final GGUF.
-- `--no-audit` skips the final combined audit. The read-only GSQ source audit before the bridge remains required.
+- `--resume` resumes a partial GSQ run and reuses or repairs RCO expert artifacts. The RCO C4 replay still walks every decoder layer to restore its independent activation stream.
+- `--reuse-gsq` replays a completed GSQ checkpoint through the inline RCO layer hooks without retraining GSQ. Use `--gsq-run-id` to select the run explicitly.
+- `--force` rebuilds RCO candidates, Search, Build, and GGUF. Combined with `--reuse-gsq`, it keeps the completed GSQ checkpoint and regenerates the RCO/ GGUF outputs.
+- `--no-audit` skips the final combined audit. The read-only GSQ source audit before Search remains required.
 - `--audit-only` runs only the separate audit script. Its default mode is `GSQ_RCO`.
-- `GSQ_DTYPE` selects the GSQ runtime precision; `bf16` is the default in `run.sh`.
+- `--dtype` accepts `bf16` or `fp32`; the top-level default is `bf16`.
 
 For a standalone read-only audit:
 
@@ -708,13 +715,13 @@ MODE=GSQ ./audit.sh
 MODE=RCO ./audit.sh
 ```
 
-`MODE` is an audit-only setting. The GSQ and RCO quantization launchers do not run audits.
+`MODE` is an audit-only setting. It does not control the quantization launchers.
 
 ### Progress and ETA
 
-GSQ reports layer and optimizer-step progress. The GSQ-to-RCO bridge reports completed layers, elapsed time, and remaining time. RCO reports expert quantization progress and its measured ETA; the upstream search reports optimization-step ETA. The audit reports layer progress and an ETA based on completed layers. The top-level runner prints each stage start, completion, and elapsed time.
+GSQ reports optimizer-step and layer progress. For each decoder layer, the inline RCO runner reports FastOBQ and replay duration; RCO's fallback report records replay coverage and the expert layers. The global Search reports its optimization progress. The top-level runner prints each stage start, completion, and elapsed time.
 
-A reliable first-run total ETA cannot be calculated before the target hardware has produced representative timings. The stage-level and layer-level estimates use live measured progress instead of a fixed runtime guess.
+A reliable first-run total ETA cannot be calculated before the target hardware has produced representative timings. Stage-level measurements are recorded during the run; no fixed runtime estimate is assumed.
 
 ### Output locations
 
@@ -723,15 +730,17 @@ The model lineage is grouped by GSQ run ID:
 ```text
 /server/models/gemma4-gsq-rco/
 ├── gsq/<model>/checkpoints/<run_id>/
-├── gsq-rco-input/<model>/<run_id>/
-├── rco/<run_id>/<model>/4bit/
+├── rco/<run_id>/<model>/<calibration_bitwidth>bit/
 ├── rco-build/<model>/<run_id>/
-└── gemma4-a4b-gsq-rco-13750MiB.gguf
+├── gguf-work/<model>/<run_id>/
+└── gemma4-a4b-gsq-rco-<run_id>-13750MiB.gguf
 ```
+
+The temporary Search reference overlay defaults to `$GSQ_RUNTIME/gsq-rco-search-overlay/<model>/<run_id>`. The RCO candidate directory contains FastOBQ candidates, QParams, the resume manifest, and the global Search assignment. The Search offload directory defaults to local `/models` storage.
 
 The final GGUF path can be changed with `GGUF_OUTPUT`. The target size can be changed with `--target-size` or `GGUF_TARGET_SIZE`. The precomputed model-matched importance matrix is selected automatically when it is present; set `IMATRIX_FILE` to use another existing matrix.
 
-The RCO average-bit target defaults to 4.5 bits over the routed expert weights. Search steps and calibration settings can be overridden with `RCO_SEARCH_STEPS`, `RCO_SEARCH_SAMPLES`, `RCO_CALIBRATION_TOKENS`, and `RCO_SEQUENCE_LENGTH`.
+The RCO average-bit target defaults to 4.5 bits over the routed expert weights. Search steps and calibration settings can be overridden with `RCO_SEARCH_STEPS`, `RCO_SEARCH_SAMPLES`, `RCO_CALIBRATION_TOKENS`, `RCO_SEQUENCE_LENGTH`, `RCO_BITWIDTHS`, and `RCO_CALIBRATION_BITWIDTH`.
 
 ### Individual quantization stages
 
@@ -745,8 +754,8 @@ bash scripts/run_rco_build.sh
 bash scripts/run_gguf_export.sh
 ```
 
-`run_gsq.sh` runs GSQ only. `run_rco_quantize.sh` runs RCO FastOBQ only. `audit.sh` verifies and reports artifacts only. The top-level `run.sh` is the supported end-to-end entry point.
-
+`run_gsq.sh` runs GSQ only when `RCO_INLINE_GSQ=0` (the default for direct invocation). The top-level `run.sh` sets `RCO_INLINE_GSQ=1` and integrates FastOBQ into the GSQ decoder-layer lifecycle. `run_rco_quantize.sh` remains available for the standalone legacy RCO workflow, but is not called by the supported `run.sh` pipeline. `audit.sh` verifies and reports artifacts only.
+ 
 ## Real Gemma 4 MoE layer qualification
 
 Before a full 30-layer run, qualify one real decoder layer with the production model, calibration loader, FastOBQ parameters, bitwidths, and target GPU. `RCO_MAX_LAYERS=1` limits quantization to decoder layer 0 while preserving the original model module list. The model loader materializes only the embedding and block 0; later layers remain meta and are not loaded during this one-layer test. All 128 experts and all three expert projections are still qualified.
