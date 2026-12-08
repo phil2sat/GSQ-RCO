@@ -184,6 +184,19 @@ def _make_harness(indices, route_weights, generator):
     return _Harness(layer)
 
 
+def _flatten_gradients(parameters, names):
+    return torch.cat(
+        [
+            (
+                parameters[name].grad
+                if parameters[name].grad is not None
+                else torch.zeros_like(parameters[name])
+            ).reshape(-1)
+            for name in names
+        ]
+    )
+
+
 def _metrics(reference: torch.Tensor, candidate: torch.Tensor):
     left = reference.detach().float()
     right = candidate.detach().float()
@@ -331,12 +344,8 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
             reference_input.grad, grouped_input.grad
         )
         names = sorted(reference_weights)
-        reference_gradients = torch.cat(
-            [reference_weights[name].grad.reshape(-1) for name in names]
-        )
-        grouped_gradients = torch.cat(
-            [grouped_weights[name].grad.reshape(-1) for name in names]
-        )
+        reference_gradients = _flatten_gradients(reference_weights, names)
+        grouped_gradients = _flatten_gradients(grouped_weights, names)
         _assert_close(
             self, f"all-weight-gradients/tokens={token_count}",
             reference_gradients, grouped_gradients
@@ -403,12 +412,8 @@ class GroupedExpertEquivalenceTests(unittest.TestCase):
             reference_loss.backward()
             grouped_loss.backward()
             names = sorted(reference_weights)
-            reference_gradients = torch.cat(
-                [reference_weights[name].grad.reshape(-1) for name in names]
-            )
-            grouped_gradients = torch.cat(
-                [grouped_weights[name].grad.reshape(-1) for name in names]
-            )
+            reference_gradients = _flatten_gradients(reference_weights, names)
+            grouped_gradients = _flatten_gradients(grouped_weights, names)
             _assert_close(
                 self, f"training-gradients/step={step}",
                 reference_gradients, grouped_gradients
