@@ -80,7 +80,7 @@ class GsqGpuFeedTests(unittest.TestCase):
             runtime_reference_patch,
         )
 
-    def test_four_sample_gumbel_batching_is_installed_only_in_train_layer(self) -> None:
+    def test_eight_sample_gumbel_batching_is_installed_only_in_train_layer(self) -> None:
         upstream = """class QuantizationTrainer:
     def train_layer(self, layer_name, train_all, val_all, logging, layer_idx=None, num_layers=None):
         num_samples = train_all['input'].shape[0]
@@ -95,8 +95,8 @@ class GsqGpuFeedTests(unittest.TestCase):
         patched = patch_gsq_training_batching(upstream)
         ast.parse(patched)
 
-        self.assertIn('GSQ_TRAIN_BATCH_SIZE", "4"', patched)
-        self.assertIn('GSQ_TRAIN_MICROBATCH_SIZE", "4"', patched)
+        self.assertIn('GSQ_TRAIN_BATCH_SIZE", "8"', patched)
+        self.assertIn('GSQ_TRAIN_MICROBATCH_SIZE", "8"', patched)
         self.assertIn("[GSQ_TRAIN_BATCHING]", patched)
         self.assertIn("micro = min(batch_size, requested_microbatch)", patched)
 
@@ -120,8 +120,8 @@ class GsqGpuFeedTests(unittest.TestCase):
         patched = patch_gsq_batch_prefetch(upstream)
         ast.parse(patched)
 
-        self.assertIn('GSQ_TRAIN_GPU_CACHE_FRACTION", "0.25"', patched)
-        self.assertIn('GSQ_TRAIN_GPU_CACHE_GB", "1.0"', patched)
+        self.assertIn('GSQ_TRAIN_GPU_CACHE_FRACTION", "1.0"', patched)
+        self.assertIn('GSQ_TRAIN_GPU_CACHE_GB", "4.0"', patched)
         self.assertIn('GSQ_TRAIN_PREFETCH_BATCHES", "4"', patched)
         self.assertIn("torch.cuda.Stream(device=device)", patched)
         self.assertIn("copy_stream.wait_event(previous_use)", patched)
