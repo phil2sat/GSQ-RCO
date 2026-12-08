@@ -69,6 +69,8 @@ class GsqGpuFeedTests(unittest.TestCase):
             "self._reference_cache[key] = tuple(t.detach() for t in tensors)",
             runtime_reference_patch,
         )
+        self.assertIn("[GSQ_REFERENCE_CACHE] storage=gpu", runtime_reference_patch)
+        self.assertIn("self._gsq_reference_cache_gpu_logged = False", adapter_source)
         self.assertNotIn(
             "self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)",
             runtime_reference_patch,
@@ -95,6 +97,10 @@ class GsqGpuFeedTests(unittest.TestCase):
         self.assertIn("copy_stream.wait_event(previous_use)", patched)
         self.assertIn("current_stream.wait_event(copy_events[slot])", patched)
         self.assertIn("self.model._gsq_train_input_prefetch_cache = cache_entry", patched)
+
+        adapter_source = self.read("integration/gsq_gemma4_a4b.py")
+        self.assertIn("self._gsq_train_input_prefetch_cache = None", adapter_source)
+        self.assertIn("self._gsq_active_batch_key = None", adapter_source)
 
         runtime_source = self.read("integration/fp32_gsq_patch.py")
         self.assertIn("(root / " + '"src" / "trainer.py", patch_gsq_batch_prefetch)', runtime_source)
