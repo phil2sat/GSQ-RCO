@@ -171,7 +171,7 @@ class PipelineContractTests(unittest.TestCase):
         command_tokens = []
         for line in command_lines:
             line = line.strip()
-            if line.endswith("\\\\"):
+            if line.endswith("\\"):
                 line = line[:-1].rstrip()
             if line:
                 command_tokens.extend(shlex.split(line))
