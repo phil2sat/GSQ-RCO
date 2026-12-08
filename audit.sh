@@ -93,7 +93,7 @@ fi
 
 if [[ "$RCO_SAVE_DIR" == "/server/models/gemma4-gsq-rco/rco" && -n "$GSQ_RUN_ID" ]]; then
   candidate="$RCO_SAVE_DIR/$GSQ_RUN_ID"
-  if [[ -s "$candidate/$MODEL_NAME/4bit/rtn-fallback-report.json" ]]; then
+  if [[ -s "$candidate/$MODEL_NAME/${RCO_CALIBRATION_BITWIDTH:-4}bit/rtn-fallback-report.json" ]]; then
     RCO_SAVE_DIR="$candidate"
     export RCO_SAVE_DIR
   fi
@@ -165,7 +165,16 @@ PY
 }
 
 audit_rco() {
-  local database="$RCO_SAVE_DIR/$MODEL_NAME/4bit"
+  local calibration_bitwidth="${RCO_CALIBRATION_BITWIDTH:-4}"
+  local group_size="${RCO_GROUP_SIZE:-64}"
+  local database="$RCO_SAVE_DIR/$MODEL_NAME/${calibration_bitwidth}bit"
+  local bitwidth_csv="${RCO_BITWIDTHS:-3,4,5,8}"
+  local -a bitwidths=()
+  IFS=',' read -r -a bitwidths <<< "$bitwidth_csv"
+  if (("${#bitwidths[@]}" == 0)); then
+    echo "RCO_BITWIDTHS must contain at least one bitwidth." >&2
+    return 2
+  fi
   local rtn_report="$database/rtn-fallback-report.json"
   [[ -s "$rtn_report" ]] || {
     echo "RCO report not found: $rtn_report" >&2
@@ -220,7 +229,7 @@ PY
     printf '[AUDIT RCO] layer=%d/%d START\n' "$((layer + 1))" "$NUM_LAYERS"
     python "$ROOT/scripts/audit_rco_layer.py" \
       --database "$database" --report "$rtn_report" --layer "$layer" \
-      --experts 128 --group-size 64 --bitwidths 3 4 5 8 --audit-output "$report"
+      --experts 128 --group-size "$group_size" --bitwidths "${bitwidths[@]}" --audit-output "$report"
 
     local elapsed=$((SECONDS - started))
     local completed=$((layer + 1))
@@ -240,7 +249,7 @@ case "$MODE" in
 esac
 
 python - "$AUDIT_REPORT" "$MODE" "$MODEL" "$NUM_LAYERS" "$GSQ_RUN_ID" \
-  "$GSQ_RUN_DIR" "$RCO_SAVE_DIR/$MODEL_NAME/4bit" <<'PY'
+  "$GSQ_RUN_DIR" "$RCO_SAVE_DIR/$MODEL_NAME/${RCO_CALIBRATION_BITWIDTH:-4}bit" <<'PY'
 import json
 import sys
 from datetime import datetime, timezone
