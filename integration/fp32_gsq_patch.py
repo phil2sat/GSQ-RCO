@@ -820,6 +820,15 @@ def patch_gemma_reference_timing(source: str) -> str:
             if self._reference_cache_bytes + size <= limit:
                 self._reference_cache[key] = tuple(t.detach() for t in tensors)
                 self._reference_cache_bytes += size
+                if not getattr(self, "_gsq_reference_cache_gpu_logged", False):
+                    self._gsq_reference_cache_gpu_logged = True
+                    print(
+                        "[GSQ_REFERENCE_CACHE] storage=gpu "
+                        f"device={batch.device} "
+                        f"entries={len(self._reference_cache)} "
+                        f"cache_gib={self._reference_cache_bytes / (1024 ** 3):.3f}",
+                        flush=True,
+                    )
                 phase_started = mark("cache_store", phase_started)
             elif not self._reference_cache_full_warned:
                 self._reference_cache_full_warned = True
