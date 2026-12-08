@@ -824,7 +824,7 @@ def patch_gemma_reference_timing(source: str) -> str:
     return source[:start] + method + source[end:]
 
 def patch_gemma_expert_moe_timing(source: str) -> str:
-    """Measure MoE host dispatch stages without per-expert device synchronization."""
+    """Measure MoE dispatch stages and group routes with contiguous index ranges."""
     start = source.index("    def _expert_moe(self, layer, residual, weights=None, return_components=False):")
     end = source.index("    def _feedforward(", start)
     current = source[start:end]
@@ -881,31 +881,40 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
         ).repeat_interleave(top_indices.shape[-1])
         expert_ids = top_indices.reshape(-1)
         route_weights = top_weights.reshape(-1).to(expert_input.dtype)
+
+        # Sort routes once so every expert owns one contiguous range.
         if timing_enabled:
             phase_started = time.perf_counter()
-            routed_ids = expert_ids.detach().cpu().tolist()
-            token_counts_by_expert = {}
-            for expert_id in routed_ids:
-                token_counts_by_expert[expert_id] = token_counts_by_expert.get(expert_id, 0) + 1
-            expert_id_list = sorted(token_counts_by_expert)
+        route_order = torch.argsort(expert_ids, stable=True)
+        sorted_expert_ids = expert_ids.index_select(0, route_order)
+        sorted_ids_host = sorted_expert_ids.detach().cpu().tolist()
+
+        expert_segments = []
+        token_counts = []
+        if sorted_ids_host:
+            segment_start = 0
+            current_expert = sorted_ids_host[0]
+            for position in range(1, len(sorted_ids_host)):
+                next_expert = sorted_ids_host[position]
+                if next_expert != current_expert:
+                    expert_segments.append((current_expert, segment_start, position))
+                    token_counts.append(position - segment_start)
+                    current_expert = next_expert
+                    segment_start = position
+            expert_segments.append((current_expert, segment_start, len(sorted_ids_host)))
+            token_counts.append(len(sorted_ids_host) - segment_start)
+
+        if timing_enabled:
             phase_started = mark("grouping", phase_started)
-        else:
-            expert_id_list = torch.unique(expert_ids, sorted=True)
 
         output = torch.zeros_like(expert_input)
         intermediate = self.fused_expert_intermediate_size
         fused = layer.experts
-        token_counts = []
 
-        for expert_id_value in expert_id_list:
+        for expert_id, segment_start, segment_end in expert_segments:
             phase_started = time.perf_counter() if timing_enabled else None
-            if timing_enabled:
-                expert_id = int(expert_id_value)
-                token_counts.append(token_counts_by_expert[expert_id])
-            else:
-                expert_id = int(expert_id_value.item())
-            selected = expert_ids == expert_id
-            token_idx = token_ids[selected]
+            route_positions = route_order[segment_start:segment_end]
+            token_idx = token_ids.index_select(0, route_positions)
             x = expert_input.index_select(0, token_idx)
             expert_prefix = f"{prefix}.experts.{expert_id}"
 
@@ -934,7 +943,8 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             if timing_enabled:
                 phase_started = mark("down_gemm", phase_started)
 
-            expert_output = expert_output * route_weights[selected].unsqueeze(-1)
+            selected_route_weights = route_weights.index_select(0, route_positions)
+            expert_output = expert_output * selected_route_weights.unsqueeze(-1)
             if timing_enabled:
                 phase_started = mark("route_weight", phase_started)
             output.index_add_(0, token_idx, expert_output.to(output.dtype))
@@ -942,13 +952,13 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
                 phase_started = mark("aggregation", phase_started)
 
         if return_components:
-            report(len(expert_id_list), token_counts)
+            report(len(expert_segments), token_counts)
             return output, expert_input, top_weights, top_indices
 
         result = layer.post_feedforward_layernorm_2(output).reshape_as(residual)
         if timing_enabled:
             mark("post_norm", phase_started)
-        report(len(expert_id_list), token_counts)
+        report(len(expert_segments), token_counts)
         return result
 
 '''
