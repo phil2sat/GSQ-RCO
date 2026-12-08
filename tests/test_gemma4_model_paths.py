@@ -101,6 +101,16 @@ class Gemma4ModulePathTests(unittest.TestCase):
         self.assertIn("Resolved RCO text-model path does not match the GSQ decoder layout", source)
         self.assertIn('pre_block_names.append(f"{language_prefix}rotary_emb")', source)
 
+    def test_inline_runner_retains_the_rco_tensor_transfer_helper(self):
+        source = (ROOT / "integration" / "rco_inline.py").read_text(encoding="utf-8")
+
+        self.assertIn("from common import to", source)
+        self.assertIn("self._to = to", source)
+        self.assertIn("*self._to(input_args, device=self.device)", source)
+        self.assertIn("**self._to(input_kwargs, device=self.device)", source)
+        self.assertNotIn("*to(input_args, device=self.device)", source)
+        self.assertNotIn("**to(input_kwargs, device=self.device)", source)
+
     def test_quantizer_uses_the_same_resolver_for_metadata_and_pre_blocks(self):
         source = (ROOT / "integration" / "rco_gemma4.py").read_text(encoding="utf-8")
 
