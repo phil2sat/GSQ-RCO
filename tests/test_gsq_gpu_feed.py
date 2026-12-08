@@ -106,6 +106,22 @@ class GsqGpuFeedTests(unittest.TestCase):
             runtime_source,
         )
 
+    def test_full_gpu_cache_yields_all_batches_instead_of_returning_empty_epoch(self) -> None:
+        patch_source = self.read("integration/fp32_gsq_patch.py")
+        start = patch_source.index("def patch_gsq_batch_prefetch(")
+        end = patch_source.index("\ndef ", start + 5)
+        prefetch_patch = patch_source[start:end]
+
+        self.assertIn("if not remaining_ids:", prefetch_patch)
+        self.assertIn(
+            "# All batches are already resident; yield them instead of returning an empty epoch.",
+            prefetch_patch,
+        )
+        self.assertIn("for batch_index in permutation:", prefetch_patch)
+        self.assertIn("batch = gpu_cache[start_index:start_index + batch_size]", prefetch_patch)
+        self.assertIn("yield batch", prefetch_patch)
+        self.assertIn("self.model._gsq_active_batch_key = None", prefetch_patch)
+
     def test_quarter_gpu_cache_and_four_batch_prefetch_are_installed(self) -> None:
         upstream = """class QuantizationTrainer:
     def get_random_batch_indices(self, x, num_samples, batch_size):
