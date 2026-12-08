@@ -100,18 +100,19 @@ The runner prints the selected address, port, and interfaces before preflight. N
 | Data | Default location |
 |---|---|
 | Base Gemma 4 model (source; do not move implicitly) | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy` |
-| RCO FastOBQ candidates and qparams | `/server/models/gemma4-gsq-rco/rco/<model>/4bit` |
-| RCO search workspace | `/server/models/gemma4-gsq-rco/rco-search` |
-| RCO search assignment JSON | Alongside the candidate database in its `4bit` directory |
-| RCO HF fake-quant checkpoint | `/server/models/gemma4-gsq-rco/rco-hf` |
-| RCO search disk-offload files | `/models/gemma4-gsq-rco/rco-search-offload` |
-| GGUF conversion work, BF16 intermediate, prompts, and imatrix | `/server/models/gemma4-gsq-rco/gguf-work` |
+| RCO FastOBQ candidates and qparams | `/server/models/gemma4-gsq-rco/rco/<run_id>/<model>/<calibration_bitwidth>bit` |
+| RCO Search workspace | `/server/models/gemma4-gsq-rco/rco-search/<model>/<run_id>` |
+| RCO Search assignment JSON | Alongside the candidate database in its calibration-bitwidth directory |
+| Temporary GSQ Search reference overlay | `/server/models/gemma4-gsq-rco/gsq-rco-search-overlay/<model>/<run_id>` (removed after export by default) |
+| RCO HF fake-quant checkpoint | `/server/models/gemma4-gsq-rco/rco-build/<model>/<run_id>` |
+| RCO Search disk-offload files | `/models/gemma4-gsq-rco/rco-search-offload/<model>/<run_id>` |
+| GGUF conversion work, BF16 intermediate, prompts, and imatrix | `/server/models/gemma4-gsq-rco/gguf-work/<model>/<run_id>` |
 | Precomputed model-matched llama.cpp importance matrix | `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf` |
-| Final size-targeted GGUF | `/server/models/gemma4-gsq-rco/gemma4-a4b-13750MiB.gguf` |
+| Final size-targeted GGUF | `/server/models/gemma4-gsq-rco/gemma4-a4b-gsq-rco-<run_id>-13750MiB.gguf` |
 | llama.cpp checkout | `/models/llama.cpp` |
 | Hugging Face dataset/model cache | `/models/huggingface` |
 
-The RCO runners default their persistent candidate database, fake-quant HF checkpoint, and GGUF conversion work to `/server/models`. The GSQ activation cache and RCO search disk-offload directory default to local `/models` storage. The precomputed importance matrix and the original model and llama.cpp checkout remain at their existing `/models` paths.
+The top-level `run.sh` isolates GSQ checkpoints, RCO candidate artifacts, Search workspaces, Build checkpoints, GGUF intermediates, and the final filename by the selected GSQ run ID. Persistent candidate, Build, and GGUF data default to `/server/models`; GSQ activation-cache and RCO Search disk-offload data default to local `/models`. The temporary Search reference overlay is removed after export unless `CLEAN_GSQ_RCO_INPUT=0` is set. The precomputed importance matrix and the original model and llama.cpp checkout remain at their existing `/models` paths.
 
 A precomputed importance matrix is already available at `/models/gemma-4-26B-A4B-it-SOMPOA-heresy/gemma-4-26B-A4B-it-SOMPOA-heresy.imatrix.gguf`. It comes from the [mradermacher i1-GGUF repository](https://huggingface.co/mradermacher/gemma-4-26B-A4B-it-SOMPOA-heresy-i1-GGUF), whose model card lists a dedicated 0.2 GB `imatrix` GGUF artifact for creating custom quants and identifies the matching SOMPOA-heresy fine-tune in its model lineage. The operator has confirmed that this is the intended model-specific matrix. `scripts/run_gguf_export.sh` automatically selects this file when it exists and `IMATRIX_FILE` has not been explicitly set. When selected, the runner skips both C4 prompt export and `llama-imatrix` generation; set `IMATRIX_FILE` to another existing matrix to override it. If the default file is absent, the runner falls back to generating a fresh matrix from C4.
 
@@ -599,7 +600,7 @@ The benchmark emitted non-fatal warnings for optional TorchAO CUDA/CUTLASS exten
 
 The inspected upstream WeightStore indexes files ending in `.pth`, with the filename stem parsed as the bitwidth (for example, `3.pth`, `4.pth`, `5.pth`, and `8.pth`). It can load metadata embedded in those files or from `<bitwidth>-metadata.json` / `<bitwidth>.json` sidecars.
 
-The RCO search runner expects this per-layer candidate structure under its configured `4bit` directory. Before starting search, verify that the FastOBQ stage actually writes this exact structure and that all requested bitwidths exist for every indexed layer. The loader does not automatically treat arbitrary filenames, GGUF files, or Safetensors files as candidate weights.
+The RCO search runner expects this per-layer candidate structure under its configured calibration-bitwidth directory (normally `4bit`). Before starting search, verify that the FastOBQ stage actually writes this exact structure and that all requested bitwidths exist for every indexed layer. The loader does not automatically treat arbitrary filenames, GGUF files, or Safetensors files as candidate weights.
 
 ### RCO expert artifact footprint and checkpoint formats
 
@@ -702,7 +703,7 @@ The separate standalone RCO FastOBQ stage is not run by `run.sh`. The large Sear
 
 - `--resume` resumes a partial GSQ run and reuses or repairs RCO expert artifacts. The RCO C4 replay still walks every decoder layer to restore its independent activation stream.
 - `--reuse-gsq` replays a completed GSQ checkpoint through the inline RCO layer hooks without retraining GSQ. Use `--gsq-run-id` to select the run explicitly.
-- `--force` rebuilds RCO candidates, Search, Build, and GGUF. Combined with `--reuse-gsq`, it keeps the completed GSQ checkpoint and regenerates the RCO/ GGUF outputs.
+- `--force` rebuilds RCO candidates, Search, Build, and GGUF. Combined with `--reuse-gsq`, it keeps the completed GSQ checkpoint and regenerates the RCO and GGUF outputs.
 - `--no-audit` skips the final combined audit. The read-only GSQ source audit before Search remains required.
 - `--audit-only` runs only the separate audit script. Its default mode is `GSQ_RCO`.
 - `--dtype` accepts `bf16` or `fp32`; the top-level default is `bf16`.
