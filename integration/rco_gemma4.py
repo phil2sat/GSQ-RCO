@@ -1733,6 +1733,10 @@ class Gemma4Quantizer(UpstreamQuantizer):
                     item["decoder_layer"]
                     for item in getattr(self, "_rtn_replay_records", [])
                 }),
+                "expert_layers": sorted(
+                    int(layer)
+                    for layer in getattr(self, "_rco_expert_layers", [])
+                ),
                 "replay_samples": len(getattr(self, "_rtn_replay_records", [])),
             },
             "replay_validation": getattr(self, "_rtn_replay_records", []),
