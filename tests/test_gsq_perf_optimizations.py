@@ -8,6 +8,7 @@ from integration.fp32_gsq_patch import (
     patch_gemma_sparse_expert_load,
     patch_gemma_sparse_expert_mse,
     patch_gemma_reference_timing,
+    patch_gemma_expert_moe_timing,
     patch_gumbel_backward_timing,
 )
 
@@ -42,6 +43,24 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("reference_expert = (", calculate_mse)
         self.assertIn("len(expert_ids) == 1", calculate_mse)
         self.assertIn("return self._calculate_single_expert_mse(", calculate_mse)
+
+    def test_expert_moe_timing_patch_is_valid_and_idempotent(self):
+        source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
+            encoding="utf-8"
+        )
+        patched = patch_gemma_sparse_expert_mse(source)
+        patched = patch_gemma_expert_moe_timing(patched)
+        ast.parse(patched)
+        method = patched.split(
+            "    def _expert_moe(", 1
+        )[1].split("    def _feedforward(", 1)[0]
+        self.assertIn("[GSQ_MOE_TIMING]", method)
+        self.assertIn("gate_gemm", method)
+        self.assertIn("up_gemm", method)
+        self.assertIn("down_gemm", method)
+        self.assertIn("tokens_per_expert", method)
+        self.assertIn('os.environ.get("GSQ_STEP_TIMING", "0")', method)
+        self.assertEqual(patch_gemma_expert_moe_timing(patched), patched)
 
     def test_reference_timing_patch_is_valid_and_idempotent(self):
         source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
