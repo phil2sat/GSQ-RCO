@@ -25,6 +25,8 @@ jobs:
         run: python -m unittest discover -s tests -p 'test_install_gsq.py'
       - name: Validate GSQ performance optimizations
         run: python -m unittest discover -s tests -p 'test_gsq_perf_optimizations.py' -v
+      - name: Validate GSQ GPU batch staging and prefetch
+        run: python -m unittest discover -s tests -p 'test_gsq_gpu_feed.py' -v
       - name: Validate GSQ dtype runtime selection
         run: python -m unittest discover -s tests -p 'test_gsq_dtype.py'
       - name: Validate architecture-weighted GSQ ETA
