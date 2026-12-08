@@ -1288,6 +1288,60 @@ def patch_rco_search_deltas(source: str) -> str:
 
 
 
+
+
+def patch_gsq_training_batching(source: str) -> str:
+    """Run Gumbel updates on four samples per optimizer step without changing calibration."""
+    start = source.index("    def train_layer(")
+    end = source.index("    def train_step(", start)
+    method = source[start:end]
+
+    old_batch = "        batch_size = self.config.data.batch_size // self.world_size\n"
+    new_batch = '''        data_batch_size = max(
+            1, self.config.data.batch_size // max(1, self.world_size)
+        )
+        training_batch_size = int(os.environ.get("GSQ_TRAIN_BATCH_SIZE", "4"))
+        if training_batch_size < 1:
+            raise ValueError("GSQ_TRAIN_BATCH_SIZE must be a positive integer")
+        batch_size = min(num_samples, max(data_batch_size, training_batch_size))
+'''
+    if "[GSQ_TRAIN_BATCHING]" not in method:
+        count = method.count(old_batch)
+        if count != 1:
+            raise RuntimeError(
+                "Missing or ambiguous GSQ train-layer batch-size anchor: "
+                f"found {count}"
+            )
+        method = method.replace(old_batch, new_batch, 1)
+
+    old_micro = "        micro = max(1, self.config.training.device_microbatch_size)\n"
+    new_micro = '''        requested_microbatch = int(
+            os.environ.get("GSQ_TRAIN_MICROBATCH_SIZE", "4")
+        )
+        if requested_microbatch < 1:
+            raise ValueError("GSQ_TRAIN_MICROBATCH_SIZE must be a positive integer")
+        micro = min(batch_size, requested_microbatch)
+        if self.global_rank == 0:
+            print(
+                "[GSQ_TRAIN_BATCHING] "
+                f"layer={layer_idx} samples={num_samples} "
+                f"optimizer_batch={batch_size} gpu_microbatch={micro} "
+                f"steps_per_epoch={(num_samples + batch_size - 1) // batch_size}",
+                flush=True,
+            )
+'''
+    if "[GSQ_TRAIN_BATCHING]" not in method:
+        count = method.count(old_micro)
+        if count != 1:
+            raise RuntimeError(
+                "Missing or ambiguous GSQ train-layer microbatch anchor: "
+                f"found {count}"
+            )
+        method = method.replace(old_micro, new_micro, 1)
+
+    return source[:start] + method + source[end:]
+
+
 def patch_gsq_batch_prefetch(source: str) -> str:
     """Stage one quarter of training batches on the GPU and prefetch four-batch chunks."""
     start = source.index("    def get_random_batch_indices(")
@@ -1521,6 +1575,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
         (root / "src" / "models" / "base.py", patch_step_timing_base),
         (root / "src" / "moe" / "router_cache.py", patch_router_cache),
         (root / "src" / "trainer.py", patch_step_timing_trainer),
+        (root / "src" / "trainer.py", patch_gsq_training_batching),
         (root / "src" / "trainer.py", patch_gsq_batch_prefetch),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_adapter),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_calculate_mse),
