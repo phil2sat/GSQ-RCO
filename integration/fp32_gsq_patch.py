@@ -247,8 +247,7 @@ def patch_step_timing_trainer(source: str) -> str:
                 "quantizer_forward": 0.0,
                 "reference_forward": 0.0,
                 "quantized_forward": 0.0,
-                "loss": 0.0,
-                "backward": 0.0,
+                "loss": 0.0,                "backward": 0.0,
                 "optimizer_step": 0.0,
             }
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -497,8 +496,7 @@ def patch_gemma_calculate_mse(source: str) -> str:
             )
             quantized = (
                 batch
-                + layer.post_feedforward_layernorm(dense_output + reference_expert)
-            ) * layer.layer_scalar
+                + layer.post_feedforward_layernorm(dense_output + reference_expert)            ) * layer.layer_scalar
         else:
             quantized = self._feedforward(batch, quantized_weights)
 
@@ -681,6 +679,153 @@ def patch_gemma_sparse_expert_load(source: str) -> str:
         raise RuntimeError("Gemma expert checkpoint reload anchor not found")
     return source.replace(old, new, 1)
 
+
+def patch_gemma_reference_timing(source: str) -> str:
+    """Instrument dense and sparse reference-cache work without changing results."""
+    start = source.index("    def _single_expert_reference(self, layer, batch):")
+    end = source.index("    def _freeze_current_layer(", start)
+    current = source[start:end]
+    if "[GSQ_REFERENCE_TIMING]" in current:
+        return source
+
+    method = '''    def _single_expert_reference(self, layer, batch):
+        """Return cached reference parts and report their individual costs on demand."""
+        timing_enabled = os.environ.get("GSQ_STEP_TIMING", "0") == "1"
+        timings = {}
+        total_started = time.perf_counter()
+
+        def synchronize():
+            if timing_enabled and batch.is_cuda:
+                torch.cuda.current_stream(batch.device).synchronize()
+
+        def mark(name, phase_started):
+            if not timing_enabled:
+                return time.perf_counter()
+            synchronize()
+            now = time.perf_counter()
+            timings[name] = (now - phase_started) * 1000.0
+            return now
+
+        def report(cache_state):
+            if not timing_enabled:
+                return
+            synchronize()
+            total_ms = (time.perf_counter() - total_started) * 1000.0
+            fields = " ".join(
+                f"{name}_ms={timings.get(name, 0.0):.2f}"
+                for name in (
+                    "key", "dense_mlp", "dense_norm", "expert_moe",
+                    "cache_store", "cache_restore", "expert_input",
+                    "reference_assembly", "verify",
+                )
+            )
+            print(
+                f"[GSQ_REFERENCE_TIMING] layer={self.current_layer_idx} "
+                f"cache={cache_state} shape={tuple(batch.shape)} "
+                f"{fields} total_ms={total_ms:.2f} "
+                f"entries={len(self._reference_cache)} "
+                f"bytes={self._reference_cache_bytes}",
+                flush=True,
+            )
+
+        with torch.no_grad():
+            if not self._reference_cache_enabled():
+                phase_started = time.perf_counter()
+                dense_output = self._dense_mlp(layer, batch, None)
+                phase_started = mark("dense_mlp", phase_started)
+                dense_output = layer.post_feedforward_layernorm_1(dense_output)
+                phase_started = mark("dense_norm", phase_started)
+                base_sum, expert_input, top_weights, top_indices = self._expert_moe(
+                    layer, batch, None, return_components=True
+                )
+                phase_started = mark("expert_moe", phase_started)
+                reference = self._reference_from_parts(
+                    layer, batch, dense_output, base_sum
+                )
+                mark("reference_assembly", phase_started)
+                report("disabled")
+                return dense_output, base_sum, expert_input, top_weights, top_indices, reference
+
+            phase_started = time.perf_counter()
+            key = self._reference_cache_key(batch)
+            phase_started = mark("key", phase_started)
+            entry = self._reference_cache.get(key)
+            if entry is not None:
+                phase_started = time.perf_counter()
+                device = batch.device
+                dense_output = entry[0].to(device)
+                base_sum = entry[1].to(device)
+                top_weights = entry[2].to(device)
+                top_indices = entry[3].to(device)
+                phase_started = mark("cache_restore", phase_started)
+
+                flat = batch.reshape(-1, batch.shape[-1])
+                expert_input = layer.pre_feedforward_layernorm_2(flat)
+                phase_started = mark("expert_input", phase_started)
+                reference = self._reference_from_parts(
+                    layer, batch, dense_output, base_sum
+                )
+                phase_started = mark("reference_assembly", phase_started)
+
+                if (
+                    os.environ.get("GSQ_REFERENCE_CACHE_VERIFY", "0") == "1"
+                    and self._reference_cache_verified < 8
+                ):
+                    fresh = self._compute_reference_parts(layer, batch)
+                    fresh_reference = self._reference_from_parts(
+                        layer, batch, fresh[0], fresh[1]
+                    )
+                    diff = (
+                        fresh_reference.float() - reference.float()
+                    ).abs().max().item()
+                    self._reference_cache_verified += 1
+                    print(
+                        f"[GSQ] reference-cache verify: max_abs_diff={diff:.3e} "
+                        f"(reference max_abs={fresh_reference.float().abs().max().item():.3e})",
+                        flush=True,
+                    )
+                    mark("verify", phase_started)
+                report("hit")
+                return dense_output, base_sum, expert_input, top_weights, top_indices, reference
+
+            phase_started = time.perf_counter()
+            dense_output = self._dense_mlp(layer, batch, None)
+            phase_started = mark("dense_mlp", phase_started)
+            dense_output = layer.post_feedforward_layernorm_1(dense_output)
+            phase_started = mark("dense_norm", phase_started)
+            base_sum, expert_input, top_weights, top_indices = self._expert_moe(
+                layer, batch, None, return_components=True
+            )
+            phase_started = mark("expert_moe", phase_started)
+
+            tensors = (dense_output, base_sum, top_weights, top_indices)
+            size = sum(t.numel() * t.element_size() for t in tensors)
+            limit = int(float(os.environ.get("GSQ_REFERENCE_CACHE_GB", "8")) * (1024 ** 3))
+            if self._reference_cache_bytes + size <= limit:
+                self._reference_cache[key] = tuple(t.detach().cpu() for t in tensors)
+                self._reference_cache_bytes += size
+                phase_started = mark("cache_store", phase_started)
+            elif not self._reference_cache_full_warned:
+                self._reference_cache_full_warned = True
+                print(
+                    "[GSQ] reference cache full "
+                    f"({self._reference_cache_bytes / 1024 ** 3:.2f} GiB); remaining "
+                    "samples are recomputed each step. Raise GSQ_REFERENCE_CACHE_GB "
+                    "if host RAM allows.",
+                    flush=True,
+                )
+                phase_started = mark("cache_store", phase_started)
+
+            reference = self._reference_from_parts(
+                layer, batch, dense_output, base_sum
+            )
+            mark("reference_assembly", phase_started)
+            report("miss")
+            return dense_output, base_sum, expert_input, top_weights, top_indices, reference
+
+'''
+    return source[:start] + method + source[end:]
+
 def patch_gumbel_backward_timing(source: str) -> str:
     """Reuse the forward Gumbel softmax and reduce scale gradients by group."""
     if (
@@ -747,8 +892,7 @@ def patch_gumbel_backward_timing(source: str) -> str:
             torch.cuda.set_rng_state(ctx.cuda_fwd_rng_state, device=device)
             eps = 1e-8
             masked_logits = quant_logits.masked_fill(~valid_shift_mask, -1e9)
-            u = torch.rand_like(masked_logits)
-            noise = -torch.log(-torch.log(u + eps) + eps)
+            u = torch.rand_like(masked_logits)            noise = -torch.log(-torch.log(u + eps) + eps)
             soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)
             soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)
 """
@@ -879,6 +1023,7 @@ def apply_fp32_runtime(gsq_root: Path) -> None:
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_calculate_mse),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_mse),
         (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_sparse_expert_load),
+        (root / "src" / "models" / "gemma4_a4b.py", patch_gemma_reference_timing),
         (root / "src" / "quantization" / "gumbel_quantizer_int.py", patch_gumbel_backward_timing),
     )
     for path, patch in targets:
