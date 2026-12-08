@@ -1,0 +1,95 @@
+import ast
+import unittest
+from pathlib import Path
+
+from integration.fp32_gsq_patch import (
+    patch_gemma_adapter,
+    patch_gemma_calculate_mse,
+    patch_gemma_sparse_expert_load,
+    patch_gemma_sparse_expert_mse,
+    patch_gumbel_backward_timing,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class GemmaDenseMoeReusePatchTests(unittest.TestCase):
+    def test_full_adapter_patch_sequence_is_valid_and_reuses_reference_moe(self):
+        source = (ROOT / "integration" / "gsq_gemma4_a4b.py").read_text(
+            encoding="utf-8"
+        )
+        for patch in (
+            patch_gemma_adapter,
+            patch_gemma_calculate_mse,
+            patch_gemma_sparse_expert_mse,
+            patch_gemma_sparse_expert_load,
+        ):
+            source = patch(source)
+
+        ast.parse(source)
+        calculate_mse = source.split("    def calculate_mse(", 1)[1].split(
+            "    def _virtual_expert_linear(", 1
+        )[0]
+
+        self.assertIn("_single_expert_reference(", calculate_mse)
+        self.assertIn(
+            "dense_output = self._dense_mlp(layer, batch, quantized_weights)",
+            calculate_mse,
+        )
+        self.assertIn("reference_expert = (", calculate_mse)
+        self.assertIn("len(expert_ids) == 1", calculate_mse)
+        self.assertIn("return self._calculate_single_expert_mse(", calculate_mse)
+
+
+class GumbelBackwardOptimizationPatchTests(unittest.TestCase):
+    def test_upstream_quantizer_patch_is_valid_and_reuses_forward_softmax(self):
+        source = (
+            ROOT / "tests" / "fixtures" / "gumbel_quantizer_int.py"
+        ).read_text(encoding="utf-8")
+        patched = patch_gumbel_backward_timing(source)
+
+        ast.parse(patched)
+        backward = patched.split(
+            "    def backward(ctx, grad_output):", 1
+        )[1]
+
+        self.assertEqual(patched.count("ctx.save_for_backward("), 1)
+        self.assertIn(
+            "ctx.save_for_backward(quant_logits, scales, soft_quant)",
+            patched,
+        )
+        self.assertNotIn("soft_quant = F.softmax", backward)
+        self.assertNotIn("torch.random.fork_rng", backward)
+        self.assertNotIn("ctx.cuda_fwd_rng_state", patched)
+        self.assertIn(
+            ".reshape(scales.shape[0], scales.shape[1], ctx.groupsize)",
+            backward,
+        )
+        self.assertIn("GSQ_QUANT_BACKWARD_TIMING", backward)
+
+        module = ast.parse(patched)
+        function = next(
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.FunctionDef) and node.name == "backward"
+        )
+        returns = [
+            node
+            for node in ast.walk(function)
+            if isinstance(node, ast.Return)
+        ]
+        self.assertEqual(len(returns), 1)
+        self.assertIsInstance(returns[0].value, ast.Tuple)
+        self.assertEqual(len(returns[0].value.elts), 10)
+
+    def test_gumbel_patch_is_idempotent(self):
+        source = (
+            ROOT / "tests" / "fixtures" / "gumbel_quantizer_int.py"
+        ).read_text(encoding="utf-8")
+        patched = patch_gumbel_backward_timing(source)
+        self.assertEqual(patch_gumbel_backward_timing(patched), patched)
+
+
+if __name__ == "__main__":
+    unittest.main()
