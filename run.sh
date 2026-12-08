@@ -251,6 +251,7 @@ if [[ "$FORCE" == "1" ]]; then
   FORCE_TARGETS=(
     "$RCO_DATABASE_DIR"
     "$RCO_SEARCH_DIR"
+    "$RCO_SEARCH_OFFLOAD_DIR"
     "$RCO_BUILD_DIR"
     "$GGUF_OUTPUT_DIR"
   )
@@ -382,7 +383,7 @@ fi
 printf '\n=== COMPLETE: GSQ + INLINE RCO -> ONE GGUF ===\n'
 printf 'Source model: %s\n' "$MODEL"
 printf 'GSQ run: %s\n' "$GSQ_RUN_DIR"
-printf 'RCO database: %s/%s/4bit\n' "$RCO_SAVE_DIR" "$MODEL_NAME"
+printf 'RCO database: %s/%s/%sbit\n' "$RCO_SAVE_DIR" "$MODEL_NAME" "$RCO_CALIBRATION_BITWIDTH"
 printf 'RCO Search model: %s (temporary)\n' "$RCO_INPUT_MODEL"
 printf 'RCO Build checkpoint: %s\n' "$RCO_BUILD_DIR"
 printf 'Final GGUF: %s\n' "$GGUF_OUTPUT"
