@@ -515,6 +515,37 @@ def patch_gsq_main_progress(source: str) -> str:
             raise SystemExit("Could not locate the upstream progress_reporter import block.")
         source = source.replace(old_import, new_import, 1)
 
+    # Reuse the run ID selected by the top-level pipeline, including on resume.
+    generator_old = '''def generate_run_id():
+    ts = time.strftime("%%Y%%m%%d-%%H%%M%%S")
+    short = uuid.uuid4().hex[:6]
+    return f"{ts}_{short}"
+'''
+    generator_new = '''def generate_run_id():
+    configured_run_id = os.environ.get("GSQ_RUN_ID", "").strip()
+    if configured_run_id:
+        if configured_run_id in {".", ".."} or os.path.basename(configured_run_id) != configured_run_id:
+            raise ValueError("GSQ_RUN_ID must be a single safe path component.")
+        return configured_run_id
+    ts = time.strftime("%%Y%%m%%d-%%H%%M%%S")
+    short = uuid.uuid4().hex[:6]
+    return f"{ts}_{short}"
+'''
+    if generator_old in source:
+        source = source.replace(generator_old, generator_new, 1)
+
+    # Capture an independent RCO C4 activation stream before GSQ offloads embeddings.
+    prepare_anchor = "        model.get_inputs(val_all, val_loader)\n"
+    prepare_block = (
+        prepare_anchor
+        + "        if os.environ.get(\\"RCO_INLINE_GSQ\\", \\"0\\") == \\"1\\":\n"
+        + "            if not hasattr(model, \\"rco_prepare_inline\\"):\n"
+        + "                raise RuntimeError(\\"The Gemma 4 GSQ adapter does not provide inline RCO support.\\")\n"
+        + "            model.rco_prepare_inline(run_id)\n"
+    )
+    if "model.rco_prepare_inline(run_id)" not in source and prepare_anchor in source:
+        source = source.replace(prepare_anchor, prepare_block, 1)
+
     layer_start_marker = "                layer_start = time.time()\n                elapsed_total = layer_start - run_start"
     layer_start_replacement = layer_start_marker + "\n                if hasattr(model, 'gsq_eta_begin_layer'):\n                    model.gsq_eta_begin_layer(layer_idx)"
     if layer_start_replacement not in source:
