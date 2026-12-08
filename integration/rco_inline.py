@@ -153,7 +153,7 @@ class RCOInlineRunner:
         self.quantizer = Gemma4Quantizer(
             self.model,
             self.data_loader,
-            quantizable_modules=r".*\\.experts\\.[0-9]+\\.(gate_proj|up_proj|down_proj)$",
+            quantizable_modules=r".*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj)$",
             pre_block_modules=[self.embed_tokens_module],
             save_dir=str(self.database_dir),
             block_modules=self.block_modules,
