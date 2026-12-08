@@ -660,6 +660,16 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         return os.environ.get("GSQ_REFERENCE_CACHE", "1") != "0"
 
     def _reference_cache_key(self, batch):
+        active_key = getattr(self, "_gsq_active_batch_key", None)
+        if active_key is not None:
+            return (
+                self.current_layer_idx,
+                tuple(batch.shape),
+                str(batch.dtype),
+                active_key,
+            )
+
+        # Keep a content-based fallback for calls outside the optimizer train step.
         sample = batch.detach().reshape(-1)[::997].float().cpu().numpy().tobytes()
         digest = hashlib.blake2b(sample, digest_size=16).hexdigest()
         return (self.current_layer_idx, tuple(batch.shape), str(batch.dtype), digest)
