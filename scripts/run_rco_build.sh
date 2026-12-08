@@ -8,7 +8,8 @@ MODEL="${MODEL:-/models/gemma-4-26B-A4B-it-SOMPOA-heresy}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL")}"
 MODEL_FOR_BUILD="${RCO_INPUT_MODEL:-$MODEL}"
 RCO_SAVE_ROOT="${RCO_SAVE_DIR:-/server/models/gemma4-gsq-rco/rco}"
-DATA_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/4bit"
+CALIBRATION_BITWIDTH="${RCO_CALIBRATION_BITWIDTH:-4}"
+DATA_DIR="$RCO_SAVE_ROOT/$MODEL_NAME/${CALIBRATION_BITWIDTH}bit"
 OUTPUT_DIR="${RCO_BUILD_DIR:-/server/models/gemma4-gsq-rco/rco-hf}"
 SEARCH_JSON="${RCO_ASSIGNMENT_JSON:-}"
 
@@ -54,6 +55,6 @@ exec python "$ROOT/vendor/RCO/run_build_checkpoint.py" quant \
   --layer-dir "$DATA_DIR" \
   --output "$OUTPUT_DIR" \
   --format fake-quant \
-  --group-size 64 \
+  --group-size "${RCO_GROUP_SIZE:-64}" \
   --symmetric \
   --no-quant-config
