@@ -690,7 +690,6 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-model", type=Path, required=True)
     parser.add_argument("--gsq-run-dir", type=Path, required=True)
-    parser.add_argument("--audit-report", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-layers", type=int, required=True)
     parser.add_argument("--audit-dir", type=Path, required=True)
