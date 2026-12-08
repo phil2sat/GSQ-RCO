@@ -572,62 +572,16 @@ def patch_gsq_main_progress(source: str) -> str:
                     report_pipeline("Writing progress.json (resume state)")
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
+
+            if os.environ.get("RCO_INLINE_GSQ", "0") == "1":
+                if not hasattr(model, "rco_process_layer"):
+                    raise RuntimeError("The Gemma 4 GSQ adapter does not provide inline RCO layer processing.")
+                model.rco_process_layer(layer_idx)
 '''
     if progress_after_gpt not in source:
         if gpt_activation_anchor not in source:
             raise SystemExit("Could not locate the GPTQ activation refresh boundary.")
         source = source.replace(gpt_activation_anchor, progress_after_gpt, 1)
-
-    # Keep one run identifier across GSQ checkpoints and inline RCO artifacts.
-    generator_old = (
-        "def generate_run_id():\n"
-        "    ts = time.strftime(\"%Y%m%d-%H%M%S\")\n"
-        "    short = uuid.uuid4().hex[:6]\n"
-        "    return f\"{ts}_{short}\"\n"
-    )
-    generator_new = (
-        "def generate_run_id():\n"
-        "    configured_run_id = os.environ.get(\"GSQ_RUN_ID\", \"\").strip()\n"
-        "    if configured_run_id:\n"
-        "        if configured_run_id in {\".\", \"..\"} or os.path.basename(configured_run_id) != configured_run_id:\n"
-        "            raise ValueError(\"GSQ_RUN_ID must be a single safe path component.\")\n"
-        "        return configured_run_id\n"
-        "    ts = time.strftime(\"%Y%m%d-%H%M%S\")\n"
-        "    short = uuid.uuid4().hex[:6]\n"
-        "    return f\"{ts}_{short}\"\n"
-    )
-    if "configured_run_id = os.environ.get(\"GSQ_RUN_ID\"" not in source:
-        if generator_old not in source:
-            raise SystemExit("Could not locate upstream generate_run_id() for the shared run ID patch.")
-        source = source.replace(generator_old, generator_new, 1)
-
-    # Capture the independent RCO C4 stream while embeddings and layer zero are resident.
-    prepare_anchor = "        model.get_inputs(val_all, val_loader)\n"
-    prepare_block = (
-        prepare_anchor
-        + "        if os.environ.get(\"RCO_INLINE_GSQ\", \"0\") == \"1\":\n"
-        + "            if not hasattr(model, \"rco_prepare_inline\"):\n"
-        + "                raise RuntimeError(\"The Gemma 4 GSQ adapter does not provide inline RCO support.\")\n"
-        + "            model.rco_prepare_inline(run_id)\n"
-    )
-    if "model.rco_prepare_inline(run_id)" not in source:
-        if prepare_anchor not in source:
-            raise SystemExit("Could not locate GSQ input-capture boundary for inline RCO preparation.")
-        source = source.replace(prepare_anchor, prepare_block, 1)
-
-    # Run FastOBQ before the current GSQ layer is offloaded and before the next-layer activations advance.
-    gpt_activation_anchor = "            model.get_layer_activations(gpt_all)"
-    rco_layer_block = (
-        "            if os.environ.get(\"RCO_INLINE_GSQ\", \"0\") == \"1\":\n"
-        "                if not hasattr(model, \"rco_process_layer\"):\n"
-        "                    raise RuntimeError(\"The Gemma 4 GSQ adapter does not provide inline RCO layer processing.\")\n"
-        "                model.rco_process_layer(layer_idx)\n"
-        + gpt_activation_anchor
-    )
-    if "model.rco_process_layer(layer_idx)" not in source:
-        if gpt_activation_anchor not in source:
-            raise SystemExit("Could not locate GSQ per-layer GPT activation boundary for inline RCO.")
-        source = source.replace(gpt_activation_anchor, rco_layer_block, 1)
 
     # Write the RCO completion report before the GSQ process hard-exits.
     main_cleanup_anchor = "            del train_loader\n"
