@@ -49,6 +49,9 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
         self._gpt_shared_state_queue = None
         self._gpt_shared_state_cursor = 0
         self._expert_calibration_cache = None
+        # PROTECTED: keep both grouped execution paths disabled until Gumbel training begins.
+        # Do not move this activation into layer setup, calibration, or GPTQ/Hessian initialization.
+        self._gsq_run_grouping_active = False
         self._reference_cache = {}
         self._reference_cache_bytes = 0
         self._reference_cache_full_warned = False
@@ -825,10 +828,12 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             num_layers=None,
         ):
             self._freeze_current_layer()
+            # PROTECTED RUN BOUNDARY:
+            # Grouping is enabled only for actual Gumbel training, never calibration/GPTQ.
             previous_grouping_state = getattr(
-                self, "_gsq_cpu_route_grouping_active", False
+                self, "_gsq_run_grouping_active", False
             )
-            self._gsq_cpu_route_grouping_active = True
+            self._gsq_run_grouping_active = True
             if dense_training_required:
                 dense_train_started = time.monotonic()
                 original_train_layer(
@@ -857,7 +862,8 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 expert_started = time.monotonic()
                 expert_trainer = trainer_class(self, config, self.dtype)
                 expert_gptq_started = time.monotonic()
-                self._gsq_cpu_route_grouping_active = False
+                # PROTECTED: do not group any route or GEMM during GPTQ/Hessian initialization.
+                self._gsq_run_grouping_active = False
                 try:
                     expert_trainer_loss = self._initialize_one_expert_gptq(
                         expert_trainer,
@@ -867,7 +873,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                         calibration_cache,
                     )
                 finally:
-                    self._gsq_cpu_route_grouping_active = True
+                    self._gsq_run_grouping_active = True
                 expert_gptq_seconds = time.monotonic() - expert_gptq_started
                 expert_gptq_durations.append(expert_gptq_seconds)
                 if expert_trainer_loss is not None:
@@ -925,7 +931,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
             self._expert_calibration_cache = None
             self._reference_cache_clear()
-            self._gsq_cpu_route_grouping_active = previous_grouping_state
+            self._gsq_run_grouping_active = previous_grouping_state
 
         trainer.train_layer = train_layer_streamed
 
