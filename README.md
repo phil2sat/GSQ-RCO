@@ -333,7 +333,9 @@ GSQ_GROUPED_EXPERT_GEMM=0
 
 ### CPU route grouping: default enabled
 
-The route metadata path now defaults `GSQ_CPU_ROUTE_GROUPING` to `1`. It copies the flattened expert IDs to host memory, sorts route positions on the CPU by expert ID, builds contiguous expert segments, and transfers the resulting route-order index tensor back to the device.
+The route metadata path defaults `GSQ_CPU_ROUTE_GROUPING` to `1`, but CPU grouping is phase-gated: it is disabled during layer setup, calibration-cache collection, and every expert's GPTQ/Hessian initialization. It is enabled for the actual GSQ training phases (dense Gumbel training and per-expert Gumbel training), then restored to its previous state after the layer run. This keeps the CPU grouping optimization in the run path rather than the GPTQ calibration path.
+
+When active, it copies the flattened expert IDs to host memory, sorts route positions on the CPU by expert ID, builds contiguous expert segments, and transfers the resulting route-order index tensor back to the device.
 
 The previous GPU-sort implementation remains available as a fallback:
 
