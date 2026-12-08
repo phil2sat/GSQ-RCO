@@ -145,6 +145,53 @@ def unfuse_gemma4_block(block: nn.Module) -> bool:
     return True
 
 
+def _get_path_module(root: nn.Module, path: str):
+    """Resolve a dotted module path without assuming a specific Gemma 4 wrapper."""
+    module = root
+    if not path:
+        return module
+    for component in path.split("."):
+        module = getattr(module, component)
+    return module
+
+
+def _resolve_gemma4_language_model_path(model: nn.Module) -> str:
+    """Return the text-model path for both full Gemma 4 and GSQ text-only roots."""
+    candidates = (
+        "model.language_model",
+        "model",
+        "language_model",
+        "",
+    )
+    for path in candidates:
+        try:
+            language_model = _get_path_module(model, path)
+        except AttributeError:
+            continue
+        if (
+            hasattr(language_model, "layers")
+            and hasattr(language_model, "rotary_emb")
+            and hasattr(language_model, "embed_tokens")
+        ):
+            return path
+    raise AttributeError(
+        "Could not locate Gemma 4 text model. Expected one of "
+        "'model.language_model', 'model', 'language_model', or the model root."
+    )
+
+
+def _is_gemma4_model(model: nn.Module) -> bool:
+    """Identify Gemma 4 by its model type or its text-model module structure."""
+    model_type = str(getattr(getattr(model, "config", None), "model_type", ""))
+    if "gemma4" in model_type.lower():
+        return True
+    try:
+        _resolve_gemma4_language_model_path(model)
+        return True
+    except AttributeError:
+        return False
+
+
 def patch_model_utils(model_utils_module) -> None:
     """Add Gemma 4 text-model traversal to upstream RCO model utilities."""
     original = {
@@ -161,14 +208,18 @@ def patch_model_utils(model_utils_module) -> None:
     }
 
     def get_layers(model):
-        if model.config.model_type == "gemma4":
-            return model.model.language_model.layers
+        if _is_gemma4_model(model):
+            return _get_path_module(
+                model, _resolve_gemma4_language_model_path(model)
+            ).layers
         return original["get_layers"](model)
 
     def get_lm_head(model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             modules = nn.ModuleList()
-            norm = model.model.language_model.norm
+            norm = _get_path_module(
+                model, _resolve_gemma4_language_model_path(model)
+            ).norm
             if norm is not None:
                 modules.append(norm)
             modules.append(model.lm_head)
@@ -176,25 +227,28 @@ def patch_model_utils(model_utils_module) -> None:
         return original["get_lm_head"](model)
 
     def get_transformer_block_class(model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             from transformers.models.gemma4.modeling_gemma4 import Gemma4TextDecoderLayer
             return Gemma4TextDecoderLayer
         return original["get_transformer_block_class"](model)
 
     def get_mlp_layer_name(model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             return "mlp"
         return original["get_mlp_layer_name"](model)
 
     def get_attn_layer_name(model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             return "self_attn"
         return original["get_attn_layer_name"](model)
 
     def get_lm_logits(hidden_states, model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             text_config = getattr(model.config, "text_config", model.config)
-            hidden_states = model.model.language_model.norm(hidden_states)
+            language_model = _get_path_module(
+                model, _resolve_gemma4_language_model_path(model)
+            )
+            hidden_states = language_model.norm(hidden_states)
             logits = model.lm_head(hidden_states)
             softcap = getattr(text_config, "final_logit_softcapping", None)
             if softcap is not None:
@@ -203,7 +257,7 @@ def patch_model_utils(model_utils_module) -> None:
         return original["get_lm_logits"](hidden_states, model)
 
     def get_hidden_size(model):
-        if model.config.model_type == "gemma4":
+        if _is_gemma4_model(model):
             text_config = getattr(model.config, "text_config", model.config)
             return text_config.hidden_size
         return original["get_hidden_size"](model)
@@ -225,10 +279,16 @@ class Gemma4Quantizer(UpstreamQuantizer):
     Hessian memory footprint.
     """
 
+    @staticmethod
+    def _resolve_language_model_path(model) -> str:
+        """Expose the actual text-model path for the inline GSQ adapter."""
+        return _resolve_gemma4_language_model_path(model)
+
+    def _language_model_path(self) -> str:
+        return self._resolve_language_model_path(self.model)
+
     def _language_model(self):
-        if self.model.config.model_type != "gemma4":
-            raise ValueError("Gemma4Quantizer requires a Gemma 4 model.")
-        return self.model.model.language_model
+        return _get_path_module(self.model, self._language_model_path())
 
     def _prepare_layer_metadata(self, input_ids: torch.Tensor, input_embeds: torch.Tensor):
         from transformers.models.gemma4.modeling_gemma4 import (
@@ -1834,14 +1894,16 @@ class Gemma4Quantizer(UpstreamQuantizer):
             blocks[0] = blocks[0].to(device)
 
         language_model = self._language_model()
+        language_model_path = self._language_model_path()
+        language_prefix = f"{language_model_path}." if language_model_path else ""
         pre_block_names = list(self.pre_block_modules)
-        pre_block_names.append("model.language_model.rotary_emb")
+        pre_block_names.append(f"{language_prefix}rotary_emb")
         if getattr(language_model, "hidden_size_per_layer_input", 0):
             pre_block_names.extend(
                 [
-                    "model.language_model.embed_tokens_per_layer",
-                    "model.language_model.per_layer_model_projection",
-                    "model.language_model.per_layer_projection_norm",
+                    f"{language_prefix}embed_tokens_per_layer",
+                    f"{language_prefix}per_layer_model_projection",
+                    f"{language_prefix}per_layer_projection_norm",
                 ]
             )
         pre_blocks = []
