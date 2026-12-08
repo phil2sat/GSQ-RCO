@@ -171,7 +171,7 @@ audit_rco() {
   local bitwidth_csv="${RCO_BITWIDTHS:-3,4,5,8}"
   local -a bitwidths=()
   IFS=',' read -r -a bitwidths <<< "$bitwidth_csv"
-  if (("${#bitwidths[@]}" == 0)); then
+  if ((${#bitwidths[@]} == 0)); then
     echo "RCO_BITWIDTHS must contain at least one bitwidth." >&2
     return 2
   fi
