@@ -61,6 +61,13 @@ class PipelineContractTests(unittest.TestCase):
         rco_adapter = self.read("integration/rco_gemma4.py")
 
         for marker in (
+            "class _RCOModelBody(nn.Module)",
+            "class _RCOModelView(nn.Module)",
+            "self.gsq_model = wrapper.model",
+            "self.model = _RCOModelView(self.gsq_model)",
+            "self.language_model = language_model",
+            "self.gsq_model(",
+            "self.model.get_submodule(block_name)",
             "class RCOInlineRunner",
             "def prepare(self)",
             "def process_layer(self, layer_id: int)",
