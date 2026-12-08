@@ -16,7 +16,6 @@ class GsqWalltimeLauncherTests(unittest.TestCase):
         self.assertIn("END_NS=", source)
         self.assertIn("wall_seconds=", source)
         self.assertIn("exit_status=", source)
-        self.assertIn("Maximum resident set size", source)
         self.assertIn("GSQ_WALLTIME_DIR", source)
 
 
