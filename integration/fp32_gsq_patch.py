@@ -281,13 +281,24 @@ def patch_step_timing_trainer(source: str) -> str:
                 torch.cuda.current_stream(self.device).synchronize()
                 timings["quantizer_forward"] += time.perf_counter() - phase_start
 
-            soft_loss = self.model.calculate_mse(
-                micro_batch.to(self.device),
-                quantized_weights,
-                self.train_attn,
-                accumulation_steps=accumulation_steps,
-                step_timing=timings,
+            cache_storage = micro_batch.untyped_storage()
+            self.model._gsq_active_batch_key = (
+                str(micro_batch.device),
+                int(cache_storage.data_ptr()),
+                int(micro_batch.storage_offset()),
+                tuple(micro_batch.shape),
+                str(micro_batch.dtype),
             )
+            try:
+                soft_loss = self.model.calculate_mse(
+                    micro_batch.to(self.device),
+                    quantized_weights,
+                    self.train_attn,
+                    accumulation_steps=accumulation_steps,
+                    step_timing=timings,
+                )
+            finally:
+                self.model._gsq_active_batch_key = None
             total_loss += soft_loss / accumulation_steps
 
         if timings is not None:
@@ -303,12 +314,15 @@ def patch_step_timing_trainer(source: str) -> str:
         quantized_weights.clear()
         if self.use_dist:
             pg = dist.group.WORLD
-            t = torch.tensor(total_loss, device=self.device, dtype=torch.float32)
+            if isinstance(total_loss, torch.Tensor):
+                t = total_loss.detach().to(device=self.device, dtype=torch.float32)
+            else:
+                t = torch.tensor(total_loss, device=self.device, dtype=torch.float32)
             if self.model.is_moe:
                 dist.all_reduce(t, op=dist.ReduceOp.SUM, group=pg)
             else:
                 dist.all_reduce(t, op=dist.ReduceOp.AVG, group=pg)
-            total_loss = t.item()
+            total_loss = t
 
         if timings is not None:
             step_idx = int(getattr(self, "_step_timing_counter", 0)) + 1
@@ -517,7 +531,7 @@ def patch_gemma_calculate_mse(source: str) -> str:
             if step_timing is not None:
                 torch.cuda.current_stream(self.device).synchronize()
                 step_timing["backward"] += time.perf_counter() - phase_start
-        return loss.item()
+        return loss.detach()
 
 '''
     return source[:start] + method + source[end:]
@@ -577,7 +591,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
                 step_timing["quantized_forward"] += time.perf_counter() - phase_start
             if not validation:
                 (zero_loss / accumulation_steps).backward()
-            return zero_loss.item()
+            return zero_loss.detach()
 
         route_slots = route_matches.index_select(0, token_idx).to(torch.int64).argmax(dim=-1)
         route_weights = top_weights[token_idx, route_slots].to(expert_input.dtype)
@@ -632,7 +646,7 @@ def patch_gemma_sparse_expert_mse(source: str) -> str:
             if step_timing is not None:
                 torch.cuda.current_stream(self.device).synchronize()
                 step_timing["backward"] += time.perf_counter() - phase_start
-        return loss.item()
+        return loss.detach()
 
 '''
     marker = "    def calculate_mse(\n"
