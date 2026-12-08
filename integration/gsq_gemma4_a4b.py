@@ -942,6 +942,8 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
             self._expert_calibration_cache = None
             self._reference_cache_clear()
+            self._gsq_train_input_prefetch_cache = None
+            self._gsq_active_batch_key = None
             self._gsq_run_grouping_active = previous_grouping_state
 
         trainer.train_layer = train_layer_streamed
