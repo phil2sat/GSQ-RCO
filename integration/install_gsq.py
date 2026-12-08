@@ -571,40 +571,41 @@ def patch_gsq_main_progress(source: str) -> str:
     progress_marker = '''            if needs_training and not is_already_done:
                 if hasattr(model, "flush_pending_saves"):
 '''
-    if progress_marker not in source:
-        progress_block = '''                if GLOBAL_RANK == 0:
+    if progress_after_gpt not in source:
+        if progress_marker not in source:
+            progress_block = '''                if GLOBAL_RANK == 0:
                     report_pipeline("Writing progress.json (resume state)")
                     save_progress(config.training.checkpoint_dir, layer_idx,
                                   run_id=run_id, wandb_run_id=wandb_run_id)
 '''
-        if progress_block in source:
-            source = source.replace(progress_block, "", 1)
-        else:
-            progress_save_pattern = re.compile(
-                r"(?m)^[ \t]*save_progress\(config\.training\.checkpoint_dir,\s*layer_idx,\n"
-                r"[ \t]*run_id=run_id,\s*wandb_run_id=wandb_run_id\)\n"
-            )
-            source, count = progress_save_pattern.subn("", source, count=1)
-            if count != 1:
-                raise SystemExit("Could not locate the upstream progress.json write call.")
-
-        if gpt_activation_anchor in source:
-            source = source.replace(gpt_activation_anchor, progress_after_gpt, 1)
-        else:
-            fallback_block = progress_after_gpt.replace(
-                gpt_activation_anchor + "\n\n",
-                "",
-                1,
-            )
-            offload_pattern = re.compile(
-                r"(?m)^(?P<indent>[ \t]*)model\.offload_to_meta\([^\n]*\)[ \t]*(?:#.*)?$"
-            )
-            match = offload_pattern.search(source)
-            if match is None:
-                raise SystemExit(
-                    "Could not locate either the GPTQ activation boundary or layer offload boundary."
+            if progress_block in source:
+                source = source.replace(progress_block, "", 1)
+            else:
+                progress_save_pattern = re.compile(
+                    r"(?m)^[ \t]*save_progress\(config\.training\.checkpoint_dir,\s*layer_idx,\n"
+                    r"[ \t]*run_id=run_id,\s*wandb_run_id=wandb_run_id\)\n"
                 )
-            source = source[:match.start()] + fallback_block + "\n" + source[match.start():]
+                source, count = progress_save_pattern.subn("", source, count=1)
+                if count != 1:
+                    raise SystemExit("Could not locate the upstream progress.json write call.")
+
+            if gpt_activation_anchor in source:
+                source = source.replace(gpt_activation_anchor, progress_after_gpt, 1)
+            else:
+                fallback_block = progress_after_gpt.replace(
+                    gpt_activation_anchor + "\n\n",
+                    "",
+                    1,
+                )
+                offload_pattern = re.compile(
+                    r"(?m)^(?P<indent>[ \t]*)model\.offload_to_meta\([^\n]*\)[ \t]*(?:#.*)?$"
+                )
+                match = offload_pattern.search(source)
+                if match is None:
+                    raise SystemExit(
+                        "Could not locate either the GPTQ activation boundary or layer offload boundary."
+                    )
+                source = source[:match.start()] + fallback_block + "\n" + source[match.start():]
 
     # Write the RCO completion report before the GSQ process hard-exits.
     main_cleanup_anchor = "            del train_loader\n"
