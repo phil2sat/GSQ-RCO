@@ -825,6 +825,10 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
             num_layers=None,
         ):
             self._freeze_current_layer()
+            previous_grouping_state = getattr(
+                self, "_gsq_cpu_route_grouping_active", False
+            )
+            self._gsq_cpu_route_grouping_active = True
             if dense_training_required:
                 dense_train_started = time.monotonic()
                 original_train_layer(
@@ -853,6 +857,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 expert_started = time.monotonic()
                 expert_trainer = trainer_class(self, config, self.dtype)
                 expert_gptq_started = time.monotonic()
+                self._gsq_cpu_route_grouping_active = False
                 expert_trainer_loss = self._initialize_one_expert_gptq(
                     expert_trainer,
                     config,
@@ -861,6 +866,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                     calibration_cache,
                 )
                 expert_gptq_seconds = time.monotonic() - expert_gptq_started
+                self._gsq_cpu_route_grouping_active = True
                 expert_gptq_durations.append(expert_gptq_seconds)
                 if expert_trainer_loss is not None:
                     expert_gptq_losses.append(expert_trainer_loss)
@@ -917,6 +923,7 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 trainer.gptq_avg_loss = sum(losses) / len(losses)
             self._expert_calibration_cache = None
             self._reference_cache_clear()
+            self._gsq_cpu_route_grouping_active = previous_grouping_state
 
         trainer.train_layer = train_layer_streamed
 
