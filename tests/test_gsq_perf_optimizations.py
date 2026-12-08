@@ -80,6 +80,7 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn('os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1")', method)
         gemm_condition = method.split("grouped_expert_gemm =", 1)[1].split("if grouped_expert_gemm:", 1)[0]
         self.assertNotIn("_gsq_run_grouping_active", gemm_condition)
+        self.assertIn("DO NOT bind this switch to _gsq_run_grouping_active", method)
         self.assertIn("grouped_padding_efficiency_pct", method)
         self.assertIn("GSQ_GROUPED_EXPERT_GEMM", method)
         self.assertIn("torch.bmm(", method)
