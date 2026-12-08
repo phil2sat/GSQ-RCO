@@ -187,19 +187,29 @@ if report.get("status") != "PASS":
 if actual != expected:
     raise SystemExit(f"RCO replay scope mismatch: actual={actual}, expected={expected}")
 if mode == "GSQ_RCO":
-    if report.get("input_mode") != "GSQ-seeded":
-        raise SystemExit("MODE=GSQ_RCO requires RCO to consume the full GSQ-derived checkpoint.")
+    input_mode = report.get("input_mode")
     if report.get("gsq_run_id") != run_id:
         raise SystemExit("RCO report references a different GSQ run.")
-    quality = report.get("quality_comparison_by_layer", [])
-    ids = [int(item.get("decoder_layer", -1)) for item in quality]
-    if ids != expected:
-        raise SystemExit(f"Per-layer GSQ/RCO quality records are incomplete: {ids}")
-    for item in quality:
-        gsq = item.get("gsq_vs_fp32", {})
-        hybrid = item.get("gsq_rco_vs_fp32", {})
-        if gsq.get("relative_l2") is None or hybrid.get("relative_l2") is None:
-            raise SystemExit(f"Missing quality metric in layer {item.get('decoder_layer')}")
+    if input_mode == "GSQ-inline":
+        provenance = report.get("gsq_inline") or {}
+        if provenance.get("run_id") != run_id:
+            raise SystemExit("Inline RCO report is missing the matching GSQ run provenance.")
+        if provenance.get("layerwise") is not True:
+            raise SystemExit("RCO report does not confirm layerwise GSQ integration.")
+        if not provenance.get("checkpoint_dir"):
+            raise SystemExit("Inline RCO report is missing the GSQ checkpoint directory.")
+    elif input_mode == "GSQ-seeded":
+        quality = report.get("quality_comparison_by_layer", [])
+        ids = [int(item.get("decoder_layer", -1)) for item in quality]
+        if ids != expected:
+            raise SystemExit(f"Per-layer GSQ/RCO quality records are incomplete: {ids}")
+        for item in quality:
+            gsq = item.get("gsq_vs_fp32", {})
+            hybrid = item.get("gsq_rco_vs_fp32", {})
+            if gsq.get("relative_l2") is None or hybrid.get("relative_l2") is None:
+                raise SystemExit(f"Missing quality metric in layer {item.get('decoder_layer')}")
+    else:
+        raise SystemExit(f"Unsupported GSQ/RCO input mode: {input_mode!r}")
 PY
 
   echo "[AUDIT RCO] database=$database layers=$NUM_LAYERS"
@@ -274,6 +284,10 @@ summary = {
             "records": quality,
             "not_end_to_end_perplexity": True,
         }
+        if mode == "GSQ_RCO" and quality else None
+    ),
+    "pipeline_input_mode": (
+        json.loads((Path(rco_dir) / "rtn-fallback-report.json").read_text(encoding="utf-8")).get("input_mode")
         if mode == "GSQ_RCO" else None
     ),
     "audit_scope": "read-only artifact integrity, qparams reconstruction, and replay validation",
