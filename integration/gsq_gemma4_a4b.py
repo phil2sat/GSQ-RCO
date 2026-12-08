@@ -858,15 +858,17 @@ class Gemma4A4BWrapper(Gemma4Wrapper):
                 expert_trainer = trainer_class(self, config, self.dtype)
                 expert_gptq_started = time.monotonic()
                 self._gsq_cpu_route_grouping_active = False
-                expert_trainer_loss = self._initialize_one_expert_gptq(
-                    expert_trainer,
-                    config,
-                    logging_arg,
-                    expert_id,
-                    calibration_cache,
-                )
+                try:
+                    expert_trainer_loss = self._initialize_one_expert_gptq(
+                        expert_trainer,
+                        config,
+                        logging_arg,
+                        expert_id,
+                        calibration_cache,
+                    )
+                finally:
+                    self._gsq_cpu_route_grouping_active = True
                 expert_gptq_seconds = time.monotonic() - expert_gptq_started
-                self._gsq_cpu_route_grouping_active = True
                 expert_gptq_durations.append(expert_gptq_seconds)
                 if expert_trainer_loss is not None:
                     expert_gptq_losses.append(expert_trainer_loss)
