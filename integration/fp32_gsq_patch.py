@@ -714,12 +714,10 @@ def patch_gumbel_backward_timing(source: str) -> str:
     )
 
     if "ctx.save_for_backward(quant_logits, scales, soft_quant)" not in source:
-        source = _replace_once(
-            source,
-            "        ctx.save_for_backward(quant_logits, scales)\n",
-            "",
-            "Gumbel forward saved tensors",
-        )
+        saved_anchor = "        ctx.save_for_backward(quant_logits, scales)\n"
+        if saved_anchor not in source:
+            raise RuntimeError("Missing Gumbel forward saved-tensors anchor")
+        source = source.replace(saved_anchor, "", 1)
         source = source.replace(
             "        ctx.cuda_fwd_rng_state = torch.cuda.get_rng_state(device=device)\n",
             "",
