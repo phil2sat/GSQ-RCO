@@ -84,14 +84,15 @@ fi
 CONFIG_SOURCE="$CONFIG"
 CONFIG="$TMPDIR/gsq-config-$BASHPID.yaml"
 python - "$CONFIG_SOURCE" "$CONFIG" "$MODEL" \
-  "$GSQ_CHECKPOINT_DIR" "$GSQ_LOG_DIR" "$GSQ_ACT_CACHE_DIR" <<'PY'
+  "$GSQ_CHECKPOINT_DIR" "$GSQ_LOG_DIR" "$GSQ_ACT_CACHE_DIR" "$GSQ_DTYPE" <<'PY'
 import sys
 from pathlib import Path
 import yaml
 
-source, target, model, checkpoints, logs, activation_cache = sys.argv[1:]
+source, target, model, checkpoints, logs, activation_cache, dtype = sys.argv[1:]
 config = yaml.safe_load(Path(source).read_text(encoding="utf-8"))
 config["model"]["name"] = model
+config["model"]["dtype"] = {"bf16": "bfloat16", "fp32": "float32"}[dtype]
 config["training"]["checkpoint_dir"] = checkpoints
 config["training"]["log_dir"] = logs
 config["training"]["act_cache_dir"] = activation_cache
@@ -118,7 +119,7 @@ if [[ "$GSQ_RESUME" == "1" ]]; then
 fi
 
 printf '[GSQ] model=%s\n' "$MODEL"
-printf '[GSQ] dtype=%s\n' "$GSQ_DTYPE"
+printf '[GSQ] dtype=%s (torch dtype=%s)\n' "$GSQ_DTYPE" "$([[ "$GSQ_DTYPE" == "bf16" ]] && echo bfloat16 || echo float32)"
 printf '[GSQ] checkpoint_dir=%s\n' "$GSQ_CHECKPOINT_DIR"
 printf '[GSQ] max_layers=%s resume=%s run_id=%s\n' "${GSQ_MAX_LAYERS:-all}" "$GSQ_RESUME" "${GSQ_RUN_ID:-auto}"
 printf '[GSQ] inline_rco=%s rco_root=%s\n' "$RCO_INLINE_GSQ" "$RCO_ROOT"
