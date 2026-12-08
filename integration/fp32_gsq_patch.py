@@ -857,10 +857,17 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             fields = " ".join(
                 f"{name}_host_ms={timings.get(name, 0.0):.2f}" for name in names
             )
+            max_tokens = max(token_counts, default=0)
+            valid_slots = sum(token_counts)
+            padded_slots = active_experts * max_tokens
+            padding_efficiency = (
+                100.0 * valid_slots / padded_slots if padded_slots else 100.0
+            )
             print(
                 f"[GSQ_MOE_TIMING] layer={self.current_layer_idx} "
                 f"shape={tuple(residual.shape)} active_experts={active_experts} "
-                f"tokens_per_expert={token_counts} syncs=1 "
+                f"tokens_per_expert={token_counts} max_tokens_per_expert={max_tokens} "
+                f"grouped_padding_efficiency_pct={padding_efficiency:.2f} syncs=1 "
                 f"{fields} total_wall_ms={total_wall_ms:.2f}",
                 flush=True,
             )
@@ -887,21 +894,24 @@ def patch_gemma_expert_moe_timing(source: str) -> str:
             phase_started = time.perf_counter()
         route_order = torch.argsort(expert_ids, stable=True)
         sorted_expert_ids = expert_ids.index_select(0, route_order)
-        unique_expert_ids, expert_counts = torch.unique_consecutive(
-            sorted_expert_ids, return_counts=True
-        )
-        group_metadata = torch.stack(
-            (unique_expert_ids, expert_counts), dim=1
-        ).detach().cpu().tolist()
-
+        sorted_expert_ids_host = sorted_expert_ids.detach().cpu().tolist()
         expert_segments = []
         token_counts = []
         segment_start = 0
-        for expert_id, count in group_metadata:
-            segment_end = segment_start + count
-            expert_segments.append((expert_id, segment_start, segment_end))
-            token_counts.append(count)
-            segment_start = segment_end
+        current_expert = None
+        for position, expert_id in enumerate(sorted_expert_ids_host):
+            if current_expert is None:
+                current_expert = expert_id
+            elif expert_id != current_expert:
+                expert_segments.append((current_expert, segment_start, position))
+                token_counts.append(position - segment_start)
+                segment_start = position
+                current_expert = expert_id
+        if current_expert is not None:
+            expert_segments.append(
+                (current_expert, segment_start, len(sorted_expert_ids_host))
+            )
+            token_counts.append(len(sorted_expert_ids_host) - segment_start)
 
         if timing_enabled:
             phase_started = mark("grouping", phase_started)
