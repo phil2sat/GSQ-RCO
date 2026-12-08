@@ -892,7 +892,8 @@ def patch_gumbel_backward_timing(source: str) -> str:
             torch.cuda.set_rng_state(ctx.cuda_fwd_rng_state, device=device)
             eps = 1e-8
             masked_logits = quant_logits.masked_fill(~valid_shift_mask, -1e9)
-            u = torch.rand_like(masked_logits)\n            noise = -torch.log(-torch.log(u + eps) + eps)
+            u = torch.rand_like(masked_logits)
+            noise = -torch.log(-torch.log(u + eps) + eps)
             soft_quant = F.softmax((masked_logits * ctx.scale + noise) / ctx.temperature, dim=0).to(init.dtype)
             soft_output = (soft_quant * shift_values.view(-1, 1, 1)).sum(dim=0)
 """
