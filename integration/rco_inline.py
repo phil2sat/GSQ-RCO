@@ -140,13 +140,23 @@ class RCOInlineRunner:
             "sym": True,
             "act_order": False,
         }
+        self.language_model_path = Gemma4Quantizer._resolve_language_model_path(
+            self.model
+        )
+        language_prefix = (
+            f"{self.language_model_path}."
+            if self.language_model_path
+            else ""
+        )
+        self.block_modules = f"{language_prefix}layers"
+        self.embed_tokens_module = f"{language_prefix}embed_tokens"
         self.quantizer = Gemma4Quantizer(
             self.model,
             self.data_loader,
-            quantizable_modules=r".*\.experts\.[0-9]+\.(gate_proj|up_proj|down_proj)$",
-            pre_block_modules=["model.language_model.embed_tokens"],
+            quantizable_modules=r".*\\.experts\\.[0-9]+\\.(gate_proj|up_proj|down_proj)$",
+            pre_block_modules=[self.embed_tokens_module],
             save_dir=str(self.database_dir),
-            block_modules="model.language_model.layers",
+            block_modules=self.block_modules,
             obq_kwargs=obq_kwargs,
             device=self.device,
             cpu_offload_modules=True,
@@ -226,14 +236,19 @@ class RCOInlineRunner:
             raise RuntimeError("Gemma 4 layer 0 must be resident before RCO inline calibration capture.")
 
         language_model = self.quantizer._language_model()
+        language_prefix = (
+            f"{self.language_model_path}."
+            if self.language_model_path
+            else ""
+        )
         pre_block_names = list(self.quantizer.pre_block_modules)
-        pre_block_names.append("model.language_model.rotary_emb")
+        pre_block_names.append(f"{language_prefix}rotary_emb")
         if getattr(language_model, "hidden_size_per_layer_input", 0):
             pre_block_names.extend(
                 [
-                    "model.language_model.embed_tokens_per_layer",
-                    "model.language_model.per_layer_model_projection",
-                    "model.language_model.per_layer_projection_norm",
+                    f"{language_prefix}embed_tokens_per_layer",
+                    f"{language_prefix}per_layer_model_projection",
+                    f"{language_prefix}per_layer_projection_norm",
                 ]
             )
         pre_blocks = []
