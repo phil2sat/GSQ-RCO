@@ -78,8 +78,8 @@ class GemmaDenseMoeReusePatchTests(unittest.TestCase):
         self.assertIn("route_order_host = sorted(", method)
         self.assertIn("torch.argsort(expert_ids, stable=True)", method)
         self.assertIn('os.environ.get("GSQ_GROUPED_EXPERT_GEMM", "1")', method)
-        self.assertIn('getattr(self, "_gsq_run_grouping_active", False)', method)
-        self.assertIn("PROTECTED: grouped GEMM is a training-run optimization only.", method)
+        gemm_condition = method.split("grouped_expert_gemm =", 1)[1].split("if grouped_expert_gemm:", 1)[0]
+        self.assertNotIn("_gsq_run_grouping_active", gemm_condition)
         self.assertIn("grouped_padding_efficiency_pct", method)
         self.assertIn("GSQ_GROUPED_EXPERT_GEMM", method)
         self.assertIn("torch.bmm(", method)
