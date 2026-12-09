@@ -1,56 +1,65 @@
-"""Fixed native-GGUF candidate profiles and the production size budget."""
+"""Fixed native-GGUF candidate profiles and the internal production budget."""
 
 from __future__ import annotations
 
-# The target is an internal production constraint, not a run.sh option.
+# Internal production target. It is deliberately not exposed as a CLI option.
 TARGET_GGUF_SIZE_MIB = 13_760
 TARGET_GGUF_SIZE_BYTES = TARGET_GGUF_SIZE_MIB * 1024 * 1024
 TARGET_AVERAGE_BPW = 4.5
 
-# Keep all qtypes which the installed llama.cpp Python quantizer implements and
-# whose block size divides a tensor's input dimension. Shape-incompatible types
-# are omitted per tensor, not padded or silently substituted.
+# Candidate types mirror the ISTA per-tensor GGUF search. The GGUF block-size
+# check in gguf_candidates.py removes formats incompatible with each tensor.
 DENSE_GGUF_QTYPES = (
+    "IQ2_XXS",
+    "IQ2_XS",
+    "IQ2_S",
+    "IQ3_XXS",
+    "IQ3_S",
     "IQ4_XS",
+    "Q2_K",
+    "Q3_K",
     "Q4_K",
-    "Q4_0",
     "Q5_K",
-    "Q5_0",
     "Q6_K",
     "Q8_0",
     "BF16",
     "F32",
 )
 
-EXPERT_GGUF_QTYPES = (
-    "Q1_0",
-    "Q2_0",
-    "Q2_K",
+EXPERT_GATE_UP_GGUF_QTYPES = (
     "IQ1_S",
     "IQ1_M",
     "IQ2_XXS",
     "IQ2_XS",
     "IQ2_S",
-    "Q3_K",
     "IQ3_XXS",
     "IQ3_S",
-    "IQ4_XS",
+    "Q2_K",
+    "Q3_K",
     "Q4_K",
-    "Q4_0",
     "Q5_K",
-    "Q5_0",
     "Q6_K",
     "Q8_0",
     "BF16",
     "F32",
 )
 
-# These tensors carry routing/control information and remain at the precision
-# selected by the official Gemma 4 converter. They are not RCO search variables.
+# Gemma 4 A4B down-projection input width is 704. Native 256-value IQ/K
+# blocks are therefore shape-incompatible and are filtered; 32/64-value
+# formats remain valid. Qwen's 512/256 shape profile must not be copied blindly.
+EXPERT_DOWN_GGUF_QTYPES = (
+    "Q2_0",
+    "Q3_0",
+    "Q4_0",
+    "Q5_0",
+    "IQ4_NL",
+    "Q8_0",
+    "BF16",
+    "F32",
+)
+
+# Router logits and router control scales are fixed-format tensors, not RCO
+# search variables. Shared-expert projections remain searchable dense tensors.
 FIXED_GGUF_TENSOR_PARTS = (
     "ffn_gate_inp",
-    "ffn_gate_inp_shexp",
-    "ffn_down_shexp",
-    "ffn_gate_shexp",
-    "ffn_up_shexp",
 )
