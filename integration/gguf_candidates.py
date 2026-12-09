@@ -1,44 +1,44 @@
 #!/usr/bin/env python3
-"""Build a disk-backed native-GGUF candidate database from resident GSQ layers.
+"""Write a disk-backed native-GGUF candidate database from resident GSQ layers.
 
-Each decoder layer is processed while it is already resident in the GSQ
-lifecycle. Quantized candidates are written in llama.cpp's native packed
-GGUF tensor formats. No full-model copy or BF16 GGUF intermediate is created.
+The runner is invoked from the GSQ layer lifecycle. Quantized candidates are
+packed once with llama.cpp's own GGUF quantizers and written to disk. A small
+manifest records the final GGUF tensor names, logical shapes, byte costs and
+module-to-tensor slices used by the RCO search.
 """
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import math
 import os
-import re
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+from safetensors import safe_open
 
 try:
     from .gguf_profile import (
         DENSE_GGUF_QTYPES,
-        EXPERT_GGUF_QTYPES,
+        EXPERT_DOWN_GGUF_QTYPES,
+        EXPERT_GATE_UP_GGUF_QTYPES,
         FIXED_GGUF_TENSOR_PARTS,
     )
 except ImportError:
     from gguf_profile import (
         DENSE_GGUF_QTYPES,
-        EXPERT_GGUF_QTYPES,
+        EXPERT_DOWN_GGUF_QTYPES,
+        EXPERT_GATE_UP_GGUF_QTYPES,
         FIXED_GGUF_TENSOR_PARTS,
     )
 
 
-SCHEMA_VERSION = 1
-GIB = 1024**3
+SCHEMA_VERSION = 2
 
 
 def _sha256_file(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
@@ -76,7 +76,7 @@ def load_gguf_runtime(llama_cpp_root: str | Path):
 
 
 def _normalized_gemma4_name(source_name: str) -> str:
-    """Apply the exact Gemma 4 name normalization used by llama.cpp."""
+    """Normalize a HF Gemma 4 key exactly as the llama.cpp Gemma4 map expects."""
     name = source_name
     if name.endswith(("per_dim_scale", "layer_scalar")):
         name += ".weight"
@@ -87,45 +87,52 @@ def _normalized_gemma4_name(source_name: str) -> str:
     return name.replace("language_model.", "")
 
 
+def _tensor_category(source_name: str, gguf_name: str) -> str:
+    if ".experts.gate_up_proj." in source_name or "ffn_gate_up_exps." in gguf_name:
+        return "expert_gate_up"
+    if ".experts.down_proj." in source_name or "ffn_down_exps." in gguf_name:
+        return "expert_down"
+    return "dense"
+
+
 def _is_fixed_tensor(gguf_name: str) -> bool:
     return any(part in gguf_name for part in FIXED_GGUF_TENSOR_PARTS)
 
 
-def _tensor_category(gguf_name: str) -> str:
-    if "_exps." in gguf_name:
-        return "expert"
-    return "dense"
-
-
-def _candidate_qtypes(gguf, category: str):
-    names = EXPERT_GGUF_QTYPES if category == "expert" else DENSE_GGUF_QTYPES
-    result = []
-    for name in names:
-        qtype = getattr(gguf.GGMLQuantizationType, name, None)
-        if qtype is not None and qtype in gguf.GGML_QUANT_SIZES:
-            result.append(qtype)
-    return result
+def _candidate_names(category: str) -> tuple[str, ...]:
+    if category == "expert_gate_up":
+        return EXPERT_GATE_UP_GGUF_QTYPES
+    if category == "expert_down":
+        return EXPERT_DOWN_GGUF_QTYPES
+    return DENSE_GGUF_QTYPES
 
 
 def _candidate_layout(gguf, qtype, shape: tuple[int, ...]):
     if not shape or shape[-1] < 1:
         return None
+    if qtype not in gguf.quants._type_traits and qtype != gguf.GGMLQuantizationType.F32:
+        return None
+
     block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
     input_size = shape[-1]
     if input_size % block_size:
         return None
+
     row_bytes = (input_size // block_size) * type_size
+    row_count = int(math.prod(shape[:-1])) if len(shape) > 1 else 1
     if qtype == gguf.GGMLQuantizationType.F32:
         output_dtype = np.dtype("<f4")
         packed_shape = shape
     else:
+        # llama.cpp's BF16 and quantized traits both return byte arrays.
         output_dtype = np.dtype("u1")
         packed_shape = (*shape[:-1], row_bytes)
+
     return {
         "block_size": int(block_size),
         "type_size": int(type_size),
         "row_bytes": int(row_bytes),
-        "row_count": int(math.prod(shape[:-1])) if len(shape) > 1 else 1,
+        "row_count": row_count,
         "output_dtype": output_dtype.str,
         "packed_shape": [int(value) for value in packed_shape],
     }
@@ -134,13 +141,12 @@ def _candidate_layout(gguf, qtype, shape: tuple[int, ...]):
 def _write_candidate(
     *,
     gguf,
-    quantize,
     source_tensor: torch.Tensor,
     output_path: Path,
     qtype,
-    shape: tuple[int, ...],
     max_chunk_mib: int,
 ) -> dict[str, Any]:
+    shape = tuple(int(value) for value in source_tensor.shape)
     layout = _candidate_layout(gguf, qtype, shape)
     if layout is None:
         raise ValueError(f"{qtype.name} cannot represent tensor shape {shape}")
@@ -169,7 +175,7 @@ def _write_candidate(
                     .contiguous()
                     .numpy()
                 )
-                packed = quantize(chunk, qtype)
+                packed = gguf.quants.quantize(chunk, qtype)
                 if packed.dtype != np.dtype(layout["output_dtype"]):
                     packed = packed.astype(layout["output_dtype"], copy=False)
                 packed.tofile(stream)
@@ -181,7 +187,7 @@ def _write_candidate(
         actual_bytes = temporary.stat().st_size
         if actual_bytes != expected_bytes:
             raise RuntimeError(
-                f"Packed size mismatch for {qtype.name}: "
+                f"Packed size mismatch for {qtype.name} shape {shape}: "
                 f"{actual_bytes} != {expected_bytes} bytes."
             )
         os.replace(temporary, output_path)
@@ -189,12 +195,14 @@ def _write_candidate(
         temporary.unlink(missing_ok=True)
         raise
 
+    numel = math.prod(shape)
     return {
         "qtype": qtype.name,
         "qtype_id": int(qtype),
-        "actual_bpw": round(output_path.stat().st_size * 8 / math.prod(shape), 8),
+        "actual_bpw": round(output_path.stat().st_size * 8 / numel, 8),
         "bytes": output_path.stat().st_size,
         "sha256": _sha256_file(output_path),
+        "logical_shape": list(shape),
         **layout,
     }
 
@@ -206,6 +214,7 @@ def _module_bindings(
     layer_id: int,
 ) -> list[dict[str, Any]]:
     base = f"model.language_model.layers.{layer_id}"
+
     if ".experts.gate_up_proj.weight" in source_name:
         if len(shape) != 3 or shape[1] % 2:
             raise RuntimeError(
@@ -251,7 +260,7 @@ def _module_bindings(
 
     module_name = source_name
     if module_name.endswith(".weight"):
-        module_name = module_name[: -len(".weight")]
+        module_name = module_name[:-7]
     return [{
         "module_name": module_name,
         "tensor_name": gguf_name,
@@ -261,7 +270,7 @@ def _module_bindings(
 
 
 class GGUFCandidateDatabase:
-    """Incrementally writes packed GGUF candidate files for each GSQ layer."""
+    """Incrementally writes shape-valid, packed GGUF candidates per output tensor."""
 
     def __init__(
         self,
@@ -270,12 +279,14 @@ class GGUFCandidateDatabase:
         output_dir: str | Path,
         llama_cpp_root: str | Path,
         num_layers: int,
+        run_id: str,
         max_chunk_mib: int = 32,
     ) -> None:
         self.model_path = Path(model_path).expanduser().resolve()
         self.output_dir = Path(output_dir).expanduser().resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.num_layers = int(num_layers)
+        self.run_id = str(run_id)
         self.max_chunk_mib = int(max_chunk_mib)
         if self.num_layers < 1:
             raise ValueError("num_layers must be positive.")
@@ -283,21 +294,34 @@ class GGUFCandidateDatabase:
             raise ValueError("max_chunk_mib must be positive.")
 
         self.gguf = load_gguf_runtime(llama_cpp_root)
-        self.quantize = self.gguf.quants.quantize
         self.name_map = self.gguf.TensorNameMap(
             self.gguf.MODEL_ARCH.GEMMA4,
             self.num_layers,
         )
+        index_path = self.model_path / "model.safetensors.index.json"
+        single_path = self.model_path / "model.safetensors"
+        if index_path.is_file():
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            self.weight_map = index.get("weight_map", {})
+            if not isinstance(self.weight_map, dict) or not self.weight_map:
+                raise RuntimeError(f"Invalid source Safetensors index: {index_path}")
+        elif single_path.is_file():
+            with safe_open(str(single_path), framework="pt", device="cpu") as handle:
+                self.weight_map = {name: single_path.name for name in handle.keys()}
+        else:
+            raise FileNotFoundError(f"No indexed Safetensors checkpoint found: {self.model_path}")
+
         self.manifest_path = self.output_dir / "candidate-manifest.json"
         if self.manifest_path.is_file():
             self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
             if (
                 self.manifest.get("schema_version") != SCHEMA_VERSION
                 or self.manifest.get("model_path") != str(self.model_path)
+                or self.manifest.get("run_id") != self.run_id
                 or int(self.manifest.get("decoder_layers", -1)) != self.num_layers
             ):
                 raise RuntimeError(
-                    "Existing GGUF candidate database belongs to another model or schema."
+                    "Existing GGUF candidate database belongs to another model, run or schema."
                 )
             if self.manifest.get("status") == "PASS":
                 raise RuntimeError("GGUF candidate database is already finalized.")
@@ -306,6 +330,7 @@ class GGUFCandidateDatabase:
                 "schema_version": SCHEMA_VERSION,
                 "status": "IN_PROGRESS",
                 "model_path": str(self.model_path),
+                "run_id": self.run_id,
                 "decoder_layers": self.num_layers,
                 "completed_layers": [],
                 "tensors": {},
@@ -319,7 +344,18 @@ class GGUFCandidateDatabase:
 
     def _map_name(self, source_name: str) -> str | None:
         normalized = _normalized_gemma4_name(source_name)
-        return self.name_map.get_name(normalized, try_suffixes=(".weight", ".bias"))
+        return self.name_map.get_name(
+            normalized,
+            try_suffixes=(".weight", ".bias"),
+        )
+
+    def _original_tensor(self, source_name: str) -> torch.Tensor | None:
+        shard_name = self.weight_map.get(source_name)
+        if shard_name is None:
+            return None
+        shard_path = self.model_path / shard_name
+        with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
+            return handle.get_tensor(source_name)
 
     def process_layer(self, layer_id: int, block: torch.nn.Module) -> None:
         layer_id = int(layer_id)
@@ -330,22 +366,19 @@ class GGUFCandidateDatabase:
             return
         if any(parameter.device.type == "meta" for parameter in block.parameters()):
             raise RuntimeError(
-                f"GSQ layer {layer_id} must be resident before GGUF candidates are generated."
+                f"GSQ layer {layer_id} must be resident before candidate generation."
             )
 
         started = time.perf_counter()
         exported = 0
         skipped = 0
         seen_names = set()
+
         for local_name, parameter in block.named_parameters(recurse=True):
-            if parameter.ndim < 2:
-                continue
-            if not local_name.endswith(("weight", "gate_up_proj", "down_proj")):
+            if parameter.ndim < 2 or not local_name.endswith("weight"):
                 continue
 
             source_name = f"model.language_model.layers.{layer_id}.{local_name}"
-            if not source_name.endswith(".weight"):
-                source_name += ".weight"
             gguf_name = self._map_name(source_name)
             if gguf_name is None:
                 skipped += 1
@@ -355,35 +388,49 @@ class GGUFCandidateDatabase:
                 skipped += 1
                 continue
             if gguf_name in seen_names or gguf_name in self.manifest["tensors"]:
-                raise RuntimeError(
-                    f"Multiple source parameters map to the same GGUF tensor: {gguf_name}"
-                )
+                raise RuntimeError(f"Duplicate candidate tensor name: {gguf_name}")
             seen_names.add(gguf_name)
 
             tensor = parameter.detach()
             shape = tuple(int(value) for value in tensor.shape)
-            category = _tensor_category(gguf_name)
-            qtypes = _candidate_qtypes(self.gguf, category)
+            category = _tensor_category(source_name, gguf_name)
+            qtype_names = _candidate_names(category)
+            qtypes = []
+            for name in qtype_names:
+                qtype = getattr(self.gguf.GGMLQuantizationType, name, None)
+                if qtype is None or qtype not in self.gguf.GGML_QUANT_SIZES:
+                    continue
+                if _candidate_layout(self.gguf, qtype, shape) is None:
+                    continue
+                qtypes.append(qtype)
+
             tensor_key = hashlib.sha256(gguf_name.encode("utf-8")).hexdigest()[:24]
             tensor_dir = self.output_dir / "tensors" / tensor_key
             candidate_records = []
+            original = None
             for qtype in qtypes:
-                layout = _candidate_layout(self.gguf, qtype, shape)
-                if layout is None:
-                    continue
+                source_for_candidate = tensor
+                source_kind = "gsq-layer"
+                if qtype.name in {"BF16", "F32"}:
+                    if original is None:
+                        original = self._original_tensor(source_name)
+                    if original is not None:
+                        source_for_candidate = original
+                        source_kind = "source-checkpoint"
+
                 candidate_path = tensor_dir / f"{qtype.name}.bin"
                 record = _write_candidate(
                     gguf=self.gguf,
-                    quantize=self.quantize,
-                    source_tensor=tensor,
+                    source_tensor=source_for_candidate,
                     output_path=candidate_path,
                     qtype=qtype,
-                    shape=shape,
                     max_chunk_mib=self.max_chunk_mib,
                 )
                 record["path"] = candidate_path.relative_to(self.output_dir).as_posix()
+                record["source"] = source_kind
                 candidate_records.append(record)
 
+            del original
             if len(candidate_records) < 2:
                 raise RuntimeError(
                     f"GGUF tensor {gguf_name} has fewer than two valid candidate types "
@@ -409,9 +456,8 @@ class GGUFCandidateDatabase:
             exported += 1
 
         if not exported:
-            raise RuntimeError(
-                f"GSQ layer {layer_id} produced no native-GGUF tensor candidates."
-            )
+            raise RuntimeError(f"GSQ layer {layer_id} produced no GGUF candidates.")
+
         self.manifest["completed_layers"].append(layer_id)
         self.manifest["completed_layers"].sort()
         self._save_manifest()
@@ -427,7 +473,7 @@ class GGUFCandidateDatabase:
         expected = list(range(self.num_layers))
         if self.manifest["completed_layers"] != expected:
             raise RuntimeError(
-                "GGUF candidate database is incomplete: "
+                "GGUF candidate database incomplete: "
                 f"completed={self.manifest['completed_layers']} expected={expected}"
             )
         if not self.manifest["tensors"]:
@@ -441,26 +487,3 @@ class GGUFCandidateDatabase:
             f"output={self.output_dir}",
             flush=True,
         )
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--llama-cpp", type=Path, required=True)
-    parser.add_argument("--num-layers", type=int, required=True)
-    parser.add_argument("--max-chunk-mib", type=int, default=32)
-    args = parser.parse_args(argv)
-    database = GGUFCandidateDatabase(
-        model_path=args.model,
-        output_dir=args.output_dir,
-        llama_cpp_root=args.llama_cpp,
-        num_layers=args.num_layers,
-        max_chunk_mib=args.max_chunk_mib,
-    )
-    database.finalize()
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
